@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mac in a Day</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Mac in a Day</h1>
+    <div class="stats" id="stats">Powered off</div>
+  </header>
+
+  <main class="desk">
+    <aside class="panel panel-left">
+      <div class="card">
+        <h2>Disk library</h2>
+        <p class="info">Disks you insert are kept in this browser, with the changes the Mac writes. StuffIt (.sit), ZIP, BinHex and MacBinary archives are unpacked onto floppies.</p>
+        <ul class="library" id="library"></ul>
+      </div>
+
+      <div class="card about">
+        <h2>About</h2>
+        <p class="info">68000/68020/68040 CPU core from <a href="https://github.com/naTmeg/ScriptedAmigaEmulator" target="_blank" rel="noopener">SAE, the Scripted Amiga Emulator</a> by Rupert Hausberger (<a href="js/vendor/gpl.htm" target="_blank">GPL 2</a>). Floppy format after MAME; Quadra 700 hardware (DAFB video, 53C96 SCSI, Enhanced ASC) after MAME's documentation and drivers; StuffIt decompressors after <a href="https://github.com/MacPaw/XADMaster" target="_blank" rel="noopener">XADMaster</a> (LGPL 2.1). No ROM or system software is included.</p>
+      </div>
+    </aside>
+
+    <section class="machine" aria-label="Emulated Macintosh">
+      <div class="case" id="case">
+        <div class="bezel">
+          <canvas id="screen" width="512" height="342" tabindex="0" aria-label="Mac screen: click to use the mouse and keyboard"></canvas>
+          <div class="screen-msg" id="msg">
+            <p class="big">No ROM loaded</p>
+            <p>Load a Macintosh Plus ROM (128 KB) or the Macintosh II ROM (256 KB), then insert a startup disk.</p>
+            <p>You can also drop the files here.</p>
+            <button class="btn primary" id="msgRom">Load ROM…</button>
+          </div>
+        </div>
+        <div class="front">
+          <span class="badge">Mac in a Day</span>
+          <div class="slot" title="Internal drive"><i class="led" id="led0"></i><span class="slit"></span></div>
+        </div>
+      </div>
+      <p class="hint" id="hint">Click the screen to capture the mouse and keyboard · Ctrl = ⌘ Command, Alt = Option · Esc releases the keyboard</p>
+    </section>
+
+    <aside class="panel panel-right">
+      <div class="card">
+        <h2>Machine</h2>
+        <div class="row">
+          <button class="btn small" id="romBtn">Load ROM…</button>
+          <button class="btn small" id="resetBtn" disabled>Restart</button>
+          <button class="btn small" id="fullBtn" title="Show the Mac screen on the whole display (Esc to leave)">⛶ Full screen</button>
+        </div>
+        <p class="info" id="romInfo">No ROM</p>
+        <div class="grid">
+          <label for="model" title="The machine follows the ROM you load: 128 KB for the Mac Plus, 256 KB for the Mac II, 1 MB for the Quadra 700">Model</label>
+          <select id="model">
+            <option value="plus">Mac Plus</option>
+            <option value="ii">Mac II (color)</option>
+            <option value="q700">Quadra 700 (68040)</option>
+          </select>
+          <label for="ram">Memory</label>
+          <select id="ram">
+            <option value="1">1 MB</option>
+            <option value="2">2 MB</option>
+            <option value="4">4 MB</option>
+            <option value="8">8 MB</option>
+            <option value="16">16 MB</option>
+            <option value="32">32 MB</option>
+          </select>
+          <label for="screenSize" class="color-only" title="The monitor (on the Mac II's video card, or the Quadra's built-in video): changing it restarts the Mac. Thousands and millions of colors are in the Monitors control panel">Screen</label>
+          <select id="screenSize" class="color-only">
+            <option value="512x384">512 × 384</option>
+            <option value="640x480">640 × 480</option>
+            <option value="800x600">800 × 600</option>
+            <option value="832x624">832 × 624</option>
+            <option value="1024x768">1024 × 768</option>
+            <option value="1152x870">1152 × 870</option>
+          </select>
+          <label for="speed">Speed</label>
+          <select id="speed">
+            <option value="1">1× (real)</option>
+            <option value="2">2×</option>
+            <option value="4">4×</option>
+            <option value="max">Max</option>
+          </select>
+          <label for="midi" title="Music programs send MIDI through the serial ports: hear it with the built-in synth or on a MIDI device of this computer">MIDI</label>
+          <select id="midi">
+            <option value="synth">Built-in synth</option>
+            <option value="off">Off</option>
+            <option value="find">MIDI device…</option>
+          </select>
+          <label for="zoom">Display</label>
+          <select id="zoom">
+            <option value="fit">Fit</option>
+            <option value="1">1×</option>
+            <option value="2">2×</option>
+            <option value="3">3×</option>
+          </select>
+        </div>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="fastBoot"> Fast memory test</label>
+          <label class="check"><input type="checkbox" id="sound"> Sound</label>
+        </div>
+      </div>
+
+      <div class="card drives">
+        <h2>Floppy drives <button class="btn small h2btn" id="blankBtn" title="Insert a new blank 800K disk">+ Blank</button></h2>
+        <div class="unit" id="drive0">
+          <i class="led" id="dled0"></i><b>Int</b><span class="dname" id="dname0">Empty</span>
+          <button class="btn small" data-insert="0" title="Insert a disk image or an archive in the internal drive">Insert</button>
+          <button class="btn small icon" data-eject="0" title="Eject" disabled>⏏</button>
+          <button class="btn small icon" data-save="0" title="Save the disk image" disabled>⤓</button>
+        </div>
+        <div class="unit" id="drive1">
+          <i class="led" id="dled1"></i><b>Ext</b><span class="dname" id="dname1">Empty</span>
+          <button class="btn small" data-insert="1" title="Insert a disk image or an archive in the external drive">Insert</button>
+          <button class="btn small icon" data-eject="1" title="Eject" disabled>⏏</button>
+          <button class="btn small icon" data-save="1" title="Save the disk image" disabled>⤓</button>
+        </div>
+      </div>
+
+      <div class="card drives" title="Partitioned images with a driver (e.g. made with Apple HD SC Setup), or bare HFS volumes. Kept in this browser with their changes. The Mac looks for hard disks when it starts: restart after attaching.">
+        <h2>Hard disks (SCSI)</h2>
+        <div class="unit">
+          <i class="led" id="hled0"></i><b>ID 0</b><span class="dname" id="hname0">None</span>
+          <button class="btn small" data-hattach="0" title="Attach a hard disk image on SCSI ID 0">Attach</button>
+          <button class="btn small icon" data-hdetach="0" title="Detach" disabled>✕</button>
+          <button class="btn small icon" data-hsave="0" title="Save the disk image" disabled>⤓</button>
+        </div>
+        <div class="unit">
+          <i class="led" id="hled1"></i><b>ID 1</b><span class="dname" id="hname1">None</span>
+          <button class="btn small" data-hattach="1" title="Attach a hard disk image on SCSI ID 1">Attach</button>
+          <button class="btn small icon" data-hdetach="1" title="Detach" disabled>✕</button>
+          <button class="btn small icon" data-hsave="1" title="Save the disk image" disabled>⤓</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <div class="drop" id="drop"><p>Drop a ROM or a disk image</p></div>
+  <div class="toast" id="toast" role="status"></div>
+
+  <input type="file" id="romFile" hidden>
+  <input type="file" id="hdFile" accept=".img,.hda,.hfv,.dsk,.image,.toast,*/*" hidden>
+  <input type="file" id="diskFile" accept=".dsk,.image,.img,.dc42,.diskcopy,.sit,.zip,.hqx,.bin,*/*" hidden>
+
+  <script src="js/vendor/sae-cpu.js"></script>
+  <script src="js/cpu-glue.js"></script>
+  <script src="js/floppy.js"></script>
+  <script src="js/iwm.js"></script>
+  <script src="js/via.js"></script>
+  <script src="js/rtc.js"></script>
+  <script src="js/keyboard.js"></script>
+  <script src="js/adb.js"></script>
+  <script src="js/scsi.js"></script>
+  <script src="js/esp.js"></script>
+  <script src="js/scc.js"></script>
+  <script src="js/asc.js"></script>
+  <script src="js/video-card.js"></script>
+  <script src="js/dafb.js"></script>
+  <script src="js/fpu.js"></script>
+  <script src="js/mac.js"></script>
+  <script src="js/macii.js"></script>
+  <script src="js/quadra.js"></script>
+  <script src="js/archive.js"></script>
+  <script src="js/stuffit-tables.js"></script>
+  <script src="js/store.js"></script>
+  <script src="js/sound.js"></script>
+  <script src="js/midi.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
