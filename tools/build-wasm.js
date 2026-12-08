@@ -1,11 +1,12 @@
-// Builds the WebAssembly 68k core (wasm/cpu.c + Musashi) and embeds it in js/cpu-wasm-bin.js
+// Builds the WebAssembly 68k core (wasm/cpu.c + Musashi, and the DSP3210 of wasm/dsp3210.c) and embeds it in js/cpu-wasm-bin.js
 // as base64, so the page also works from file:// (no fetch of a .wasm file).
 // Needs Emscripten's emcc on the PATH (emsdk_env). Usage: node tools/build-wasm.js
 const fs = require('fs'), path = require('path'), { execFileSync } = require('child_process');
 const root = path.resolve(__dirname, '..');
 const out = path.join(root, 'wasm', 'cpu.wasm');
 const exportsList = ['cpu_alloc', 'cpu_free', 'cpu_map', 'cpu_mode24', 'cpu_init', 'cpu_reset', 'cpu_execute', 'cpu_end', 'cpu_irq', 'cpu_get', 'cpu_set',
-  'cpu_regs', 'cpu_halted', 'cpu_fault', 'cpu_rd8', 'cpu_rd16', 'cpu_rd32', 'cpu_wr8', 'cpu_wr16', 'cpu_wr32'];
+  'cpu_regs', 'cpu_halted', 'cpu_fault', 'cpu_rd8', 'cpu_rd16', 'cpu_rd32', 'cpu_wr8', 'cpu_wr16', 'cpu_wr32',
+  'dsp_ram', 'dsp_reset', 'dsp_ir', 'dsp_get', 'dsp_run', 'dsp_trace', 'dsp_traced'];
 const args = [
   path.join(root, 'wasm', 'cpu.c'), '-o', out,
   '-O3', '--no-entry', '-sSTANDALONE_WASM', '-sSUPPORT_LONGJMP=wasm', '-sFILESYSTEM=0',

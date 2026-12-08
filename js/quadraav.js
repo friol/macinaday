@@ -2,8 +2,12 @@
 // Centris/Quadra 660AV), "YMCA" memory controller, "PSC" peripheral controller (VIA 1, a
 // pseudo-VIA 2, interrupt registers, DMA, sound), Cuda for ADB/clock/PRAM, CIVIC built-in
 // video, NCR 53C94 SCSI with PSC DMA, Z85C30 SCC. Hardware as described by MAME's
-// macquadraav.cpp, psc.cpp, ymca.cpp and civic.cpp (BSD-3); the code is our own. Not
-// emulated: the DSP3210, MACE Ethernet, the NewAge floppy controller, NuBus slots, video in.
+// macquadraav.cpp, psc.cpp, ymca.cpp and civic.cpp (BSD-3); the code is our own. The AT&T
+// DSP3210 (wasm/dsp3210.c, only with the WebAssembly core), where Mac OS runs the Sound
+// Manager's mixing: it sees the RAM at 0 and the I/O at $F0000000 = $50800000, the PSC holds
+// it in reset (DSPOVERRUN bit 0), sends it the sound frame interrupt on IR1 (acknowledged
+// by IACK1) and takes its doorbell (BIO0 toggled) on level 5. Not emulated: MACE Ethernet,
+// the NewAge floppy controller, NuBus slots, video in.
 // Memory map:
 //   $00000000 RAM (the ROM shows at 0 until code reads it at $40000000)
 //   $40000000 ROM (2 MB, repeated up to $4FFFFFFF)
@@ -30,8 +34,9 @@ const QUADRAAV = (() => {
   const DMA_SCSI = 0, NCHAN = 7;
   const CMD_IE = 0x1000, CMD_ENABLED = 0x0800, CMD_TERMCNT = 0x0400, CMD_DIR = 0x0200, CMD_IF = 0x0100;
   const CTRL_FROZEN = 0x4000, CTRL_CIE = 0x1000, CTRL_SWRESET = 0x0800, CTRL_PAUSE = 0x0400, CTRL_CIRQ = 0x0100;
-  const SNDCOM_FRMIE = 0x40, SNDCOM_OUTEN = 0x100;
+  const SNDCOM_FRMIE = 0x40, SNDCOM_INEN = 0x80, SNDCOM_OUTEN = 0x100;
   const SINGER_MUTE = 0x400000;
+  const DSP_RATE = 66666667 / CLOCK;   // DSP3210 clocks (CKI, 4 per instruction) per time base tick
   const ATTEN = [65536, 55142, 46396, 39037, 32846, 27636, 23253, 19565, 16462, 13851, 11654, 9806, 8250, 6942, 5841, 4915];
 
   function create(opts) {
@@ -59,6 +64,11 @@ const QUADRAAV = (() => {
     const dmaCtrl = new Uint16Array(NCHAN), dmaAddr = new Uint32Array(NCHAN * 2), dmaCnt = new Uint32Array(NCHAN * 2), dmaCmd = new Uint16Array(NCHAN * 2);
     let dmaIrqStat = 0;
     let sndCom = 0, singerCtl = SINGER_MUTE, sndInBase = 0, sndOutBase = 0, sndSize = 240, dspOverrun = 0;
+    let inSamples = 0;
+    // DSP3210: held in reset until DSPOVERRUN releases it; frameIrq = IR1 asserted, not yet
+    // acknowledged; dspT/dspDebt = how far it has run.
+    const dsp = cpu.dsp || null;
+    let dspHeld = true, dspBio = 0, frameIrq = false, dspIack1 = false, dspT = 0, dspDebt = 0;
 
     /* ---- devices ---- */
     const rtc = RTC.create({ changed: p => hooks.pram && hooks.pram(p) });
@@ -151,13 +161,45 @@ const QUADRAAV = (() => {
       return moved;
     }
 
+    /* ---- DSP3210 ---- */
+    // (global.dspTrace(kind, ...), if defined, sees the DSP's I/O, BIO, IACK and resets.)
+    const dtrace = (k, a, b) => { if (typeof dspTrace === 'function') dspTrace(k, a, b); };
+    if (dsp) dsp.init(ram, {
+      read(a, size) { const v = size === 1 ? bus.r8(a) : size === 2 ? bus.r16(a) : bus.r32(a); dtrace('rd' + size, a, v); return v; },
+      write(a, v, size) { dtrace('wr' + size, a, v); if (size === 1) bus.w8(a, v & 0xff); else if (size === 2) bus.w16(a, v & 0xffff); else bus.w32(a, v); },
+      bio(v) { dtrace('bio', v); if ((v ^ dspBio) & 1) { l5if |= 1; levels(); } dspBio = v; },       // the doorbell
+      iack(pin, on) {                           // IACK1 rising: the frame interrupt is taken
+        dtrace('iack', pin, on);
+        if (pin !== 1) return;
+        if (on && !dspIack1 && frameIrq) { frameIrq = false; dsp.ir(1, false); }
+        dspIack1 = !!on;
+      }
+    });
+    // Run the DSP up to the present (called at every event: at least every sound sample).
+    function dspSync() {
+      if (dspHeld) { dspT = clk; return; }
+      dspDebt += (clk - dspT) * DSP_RATE; dspT = clk;
+      if (dspDebt >= 4) { const n = Math.floor(dspDebt); dspDebt += dsp.run(n) - n; }
+    }
+    function dspHold(hold) {
+      if (hold === dspHeld) return;
+      dtrace(hold ? 'hold' : 'release', dsp.get(0));
+      dspSync();
+      dspHeld = hold;
+      if (hold) { dspBio = 0; if (frameIrq) { frameIrq = false; dsp.ir(1, false); } }
+      else { dsp.ir(1, false); dsp.reset(); dspT = clk; dspDebt = 0; }
+    }
+
     /* ---- PSC sound: 16-bit stereo double buffer in memory ---- */
-    // Played at the hardware position (sndPos, in the 2 x size ring at sndOutBase), as the
-    // ROM expects: the startup chime plays straight from the ROM and moves the base by a whole
-    // ring each time the position wraps to 0; read a frame behind, the two halves came out
-    // swapped, with a tear at every joint. Each output sample (22254 Hz) is the mean of the
-    // samples played since the previous one (24, 32 or 48 kHz), not just one of them.
-    const sndRate = () => 16384000 * 3 / [2048, 1536, 1024, 1024][(sndCom >> 9) & 3];
+    // A ring of 2 x size samples at sndOutBase; the hardware position (sndPos) runs through it.
+    // At each frame boundary the half just passed is fetched (as MAME does) and played during
+    // the next frame: the DSP fills the current half about 1 ms after the frame interrupt, so
+    // reading at the position gave old samples at the start of every frame (a crackle at
+    // 100 Hz). The startup chime plays straight from the ROM and moves the base by a whole
+    // ring when the position wraps to 0, after the fetch. Each output sample (22254 Hz) is the
+    // mean of the samples played since the previous one (24, 32 or 48 kHz), not just one.
+    // The DSP's BIO2 picks the crystal: 16.384 MHz (24/32/48 kHz) or 15.0528 (22.05/29.4/44.1).
+    const sndRate = () => ((dspBio & 4) ? 15052800 : 16384000) * 3 / [2048, 1536, 1024, 1024][(sndCom >> 9) & 3];
     const sndSz = () => Math.max(sndSize, 4);
     const sndPos = () => Math.floor(clk * sndRate() / CLOCK);
     function armFrame() {
@@ -165,18 +207,38 @@ const QUADRAAV = (() => {
       frameAt = Math.ceil((f + 1) * size * CLOCK / r);
       if (frameAt <= clk) frameAt = clk + 1;
     }
-    let sndLast = -1;
+    // Sound input: no source, so faint noise in the half just filled (all zeroes made Apple's
+    // speech recognition crash, as MAME notes).
+    function inputNoise() {
+      const size = sndSz(), f = Math.floor((clk * sndRate() / CLOCK + 0.5) / size);
+      const base = sndInBase + ((f + 1) & 1) * size * 4;
+      for (let i = 0; i < size * 2; i++) {
+        let h = Math.imul(inSamples * 2 + i, 2654435761 | 0) >>> 0;
+        h ^= h >>> 13; h = Math.imul(h, 1274126177) >>> 0; h ^= h >>> 16;
+        bus.w16((base + i * 2) >>> 0, ((h % 3) - 1) & 0xffff);
+      }
+      inSamples += size;
+    }
+    const played = new Float32Array(0x800);     // the half being played (left + right, scaled)
+    let playedFrame = -1, sndLast = -1;
+    function fetchHalf() {                      // at a frame boundary
+      const size = sndSz(), f = Math.floor((clk * sndRate() / CLOCK + 0.5) / size);
+      playedFrame = f;
+      if (!(sndCom & SNDCOM_OUTEN) || (singerCtl & SINGER_MUTE) || (dspOverrun & 1)) { played.fill(0, 0, size); return; }
+      const base = sndOutBase + ((f + 1) & 1) * size * 4, gl = ATTEN[(singerCtl >> 8) & 15], gr = ATTEN[(singerCtl >> 4) & 15];
+      for (let i = 0; i < size; i++) {
+        const a = (base + i * 4) >>> 0;
+        played[i] = (((bus.r16(a) << 16) >> 16) * gl + ((bus.r16(a + 2) << 16) >> 16) * gr) / (65536 * 65536);
+      }
+    }
     function sndSample() {
       const pos = sndPos(), from = pos - sndLast > 0 && pos - sndLast <= 8 ? sndLast + 1 : pos;
       sndLast = pos;
-      if (!(sndCom & SNDCOM_OUTEN) || (singerCtl & SINGER_MUTE)) return 0;
-      const ring = 2 * sndSz(), gl = ATTEN[(singerCtl >> 8) & 15], gr = ATTEN[(singerCtl >> 4) & 15];
+      if (!(sndCom & SNDCOM_OUTEN)) return 0;
+      const size = sndSz(), start = playedFrame * size;
       let sum = 0;
-      for (let p = from; p <= pos; p++) {
-        const a = (sndOutBase + (p % ring) * 4) >>> 0;
-        sum += ((bus.r16(a) << 16) >> 16) * gl + ((bus.r16(a + 2) << 16) >> 16) * gr;
-      }
-      return sum / (pos - from + 1) / (65536 * 65536);
+      for (let p = from; p <= pos; p++) sum += played[Math.min(Math.max(p - start, 0), size - 1)];
+      return sum / (pos - from + 1);
     }
 
     /* ---- PSC registers ($50F31000-$50F32FFF), 32 bits ---- */
@@ -259,6 +321,7 @@ const QUADRAAV = (() => {
             dspOverrun = setClr(dspOverrun, d, 7);
             l5if = (dspOverrun & 4) ? l5if | 2 : l5if & ~2;
             levels();
+            if ((d & 1) && dsp) dspHold(!!(dspOverrun & 1));      // a write to bit 0 drives the DSP's reset
           }
           break;
       }
@@ -427,11 +490,21 @@ const QUADRAAV = (() => {
     }
     let sndOut = new Float32Array(SAMPLES), sndN = 0;
     function events() {
+      if (dsp) dspSync();
       via1.advance(clk);
       scc.advance(clk);
       while (clk >= sndAt) { if (sndN < SAMPLES) sndOut[sndN++] = sndSample(); sndAt += LINE; }
       if (clk >= frameAt) {
-        if (sndCom & SNDCOM_FRMIE) { ifr2 |= 0x40; via2Update(); }
+        fetchHalf();
+        if (sndCom & SNDCOM_FRMIE) {
+          // to the DSP too: if it has not taken the previous one, a frame overrun (level 5)
+          if (dsp && !dspHeld) {
+            if (frameIrq) { dspOverrun |= 4; l5if |= 2; levels(); }
+            else { frameIrq = true; dsp.ir(1, true); }
+          }
+          ifr2 |= 0x40; via2Update();
+        }
+        if (sndCom & SNDCOM_INEN) inputNoise();
         armFrame();
       }
       if (clk >= tickAt) { tickAt += FRAME; tick(); }
@@ -468,6 +541,9 @@ const QUADRAAV = (() => {
       l3if = l3ier = l4if = l4ier = l5if = l5ier = l6if = l6ier = 0;
       dmaCtrl.fill(0); dmaAddr.fill(0); dmaCnt.fill(0); dmaCmd.fill(0); dmaIrqStat = 0;
       sndCom = 0; singerCtl = SINGER_MUTE; sndSize = 240; dspOverrun = 0;
+      if (dsp) { dspHeld = true; dsp.ir(1, false); }
+      dspBio = 0; frameIrq = false; dspIack1 = false;
+      played.fill(0); playedFrame = -1;
       armFrame();
       via1.reset(clk); scc.reset(); scsi.reset(); cuda.reset(); video.reset();
       overlay = true; fastRam();
@@ -511,6 +587,7 @@ const QUADRAAV = (() => {
       get frames() { return frames; },
       get halted() { return halted; },
       ram, rtc, via: via1, video, cuda, cpu,
+      dsp: { get held() { return dspHeld; }, get bio() { return dspBio; }, get pc() { return dsp ? dsp.get(0) : 0; }, get waiting() { return dsp ? dsp.get(2) : 0; } },
       psc: { get ifr2() { return ifr2; }, get ier2() { return ier2; }, get l4() { return [l4if, l4ier]; }, get l6() { return [l6if, l6ier]; }, dmaCmd, dmaCnt, dmaAddr, dmaCtrl }
     };
   }

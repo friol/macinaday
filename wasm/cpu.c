@@ -415,3 +415,6 @@ EXPORT unsigned cpu_rd32(unsigned a) { return m68k_read_memory_32(a); }
 EXPORT void cpu_wr8(unsigned a, unsigned v) { m68k_write_memory_8(a, v); }
 EXPORT void cpu_wr16(unsigned a, unsigned v) { m68k_write_memory_16(a, v); }
 EXPORT void cpu_wr32(unsigned a, unsigned v) { m68k_write_memory_32(a, v); }
+
+// The Quadra AVs' DSP3210, in the same module (it shares the Mac's RAM).
+#include "dsp3210.c"
