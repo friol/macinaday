@@ -22,14 +22,19 @@ const MACII = (() => {
     opts = opts || {};
     const hooks = opts.hooks || {};
     const ramSize = opts.ramSize || 4 * 1024 * 1024;
-    const ram = new Uint8Array(ramSize);
+    // The CPU: the WebAssembly core (js/cpu-wasm.js) when there is one, else SAE (opts.core =
+    // 'sae' forces it). RAM and ROM come from the CPU when it reaches them directly.
+    const cpu = opts.core !== 'sae' && typeof CPUWASM !== 'undefined' && CPUWASM.available() ? CPUWASM : CPUGLUE;
+    if (cpu.newMachine) cpu.newMachine();
+    const alloc = n => cpu.alloc ? cpu.alloc(n) : new Uint8Array(n);
+    const ram = alloc(ramSize);
     // Two banks: bank A at 0, bank B (same size, or absent) right after it, and the pair
     // repeats every 2 x bank A up to $3FFFFFFF. 1 MB = A only (256K SIMMs), 2 MB = A + B,
     // 4 MB = A only (1 MB SIMMs), 8 MB = A + B. Bank B absent reads as 0.
     const bankA = ramSize <= 0x200000 ? 0x100000 : 0x400000;
     const ramMask = 2 * bankA - 1;
     const ramBits = bankA === 0x100000 ? 0x00 : 0x40;               // VIA 2 PA7-6
-    let rom = new Uint8Array(0x40000), romMask = 0x3ffff;
+    const rom = alloc(0x40000), romMask = 0x3ffff;
 
     let clk = 0, frac = 0;
     let sliceEnd = 0, nextEvt = 0, tickAt = 0, secAt = 0, sndAt = 0, resetAt = 0;
@@ -48,16 +53,16 @@ const MACII = (() => {
       portB(v) { rtc.port(v); adb.portB(v); },
       inA: () => 0x81,                                        // PA7 SCC idle, PA0 (no AppleTalk boot)
       inB: () => (rtc.data() ? 1 : 0) | adb.intBit() | 0xf6,
-      irq(on) { via1Irq = on; CPUGLUE.irqChanged(); },
+      irq(on) { via1Irq = on; cpu.irqChanged(); },
       srOut() { }, srRead() { }
     });
     const via2 = VIA.create({
       now: () => clk, div: 20,
       portA() { },
       portB(v) {
-        mode32 = (v & 0x08) !== 0;                            // PB3: 32-bit addressing
+        setMode32((v & 0x08) !== 0);                          // PB3: 32-bit addressing
         // PB2 low turns the power off (Shut Down).
-        if (!(v & 0x04) && (via2.state.ddrb & 0x04)) { halted = -1; hooks.powerOff && hooks.powerOff(); CPUGLUE.stop(); }
+        if (!(v & 0x04) && (via2.state.ddrb & 0x04)) { halted = -1; hooks.powerOff && hooks.powerOff(); cpu.stop(); }
       },
       // PA7-6: the SIMM size, i.e. the size of RAM bank A (0 = 1 MB with 256K SIMMs, 1 = 4 MB
       // with 1 MB SIMMs, 2 = 16 MB, 3 = 64 MB; bank B follows it). The ROM sizes memory from it:
@@ -65,7 +70,7 @@ const MACII = (() => {
       // PA5-0: slot interrupts, active low.
       inA: () => ramBits | (0x3f & ~(card.pending ? 1 << (SLOT - 9) : 0)),
       inB: () => 0xff,
-      irq(on) { via2Irq = on; CPUGLUE.irqChanged(); },
+      irq(on) { via2Irq = on; cpu.irqChanged(); },
       srOut() { }, srRead() { }
     });
     const adb = ADB.create({ via: via1, now: () => clk, clock: CLOCK });
@@ -78,7 +83,7 @@ const MACII = (() => {
     const scsi = SCSI.create({ blockGap: true, activity: (id, kind) => hooks.scsiActivity && hooks.scsiActivity(id, kind), trace: hooks.scsiTrace });
     const scc = SCC.create({
       now: () => clk, cpuClock: CLOCK,
-      irq(on) { sccIrq = on; CPUGLUE.irqChanged(); },
+      irq(on) { sccIrq = on; cpu.irqChanged(); },
       tx: (ch, b, at) => hooks.serial && hooks.serial(ch, b, at),
       schedule: () => schedule()
     });
@@ -129,6 +134,7 @@ const MACII = (() => {
     //   32-bit: $00000000 RAM, $40000000 ROM, $50000000 I/O, $Fs000000 slot s (16 MB),
     //           $s0000000 super slot space of slot s (256 MB)
     let mode32 = true;
+    function setMode32(on) { if (on !== mode32) { mode32 = on; if (cpu.mode24) cpu.mode24(!on); } }
     function phys(a) {
       if (mode32) return a;
       a &= 0xffffff;
@@ -146,18 +152,29 @@ const MACII = (() => {
     function slotRead(p, size) {
       const { s, off } = slotOf(p);
       if (s === SLOT) return card.read(off, p < 0xf0000000);
-      CPUGLUE.busError(p, true, size);
+      cpu.busError(p, true, size);
       return 0xff;
     }
     function slotWrite(p, v, size) {
       const { s, off } = slotOf(p);
       if (s === SLOT) { card.write(off, v, p < 0xf0000000); return; }
-      CPUGLUE.busError(p, false, size);
+      cpu.busError(p, false, size);
     }
 
     // RAM at 0 for the CPU's fast path (the same bytes in 24- and 32-bit mode below ramSize),
     // unless the ROM overlay is there.
-    function fastRam() { CPUGLUE.setRam(overlay ? null : ram, ramSize); }
+    // The WebAssembly core reaches RAM and ROM itself through its page maps (32-bit and 24-bit
+    // addresses). While the overlay is on, the ROM's own space goes through the bus, whose first
+    // read there turns the overlay off.
+    function fastRam() {
+      cpu.setRam(overlay ? null : ram, ramSize);
+      if (!cpu.map) return;
+      const low = overlay ? [rom, null, {}] : [ram, ram, { period: 2 * bankA }];
+      cpu.map(0, 0x40000000, ...low);
+      cpu.map(0x40000000, 0x50000000, overlay ? null : rom, null);
+      cpu.map(0, 0x800000, low[0], low[1], { ...low[2], mode24: true });
+      cpu.map(0x800000, 0x900000, overlay ? null : rom, null, { mode24: true });
+    }
 
     const bus = {
       // RAM mirrors (see bankA): with two banks the ROM writes at the end of RAM and expects
@@ -203,6 +220,7 @@ const MACII = (() => {
       },
       // The core counts 68000 clocks; a 68020 needs about a quarter fewer.
       cycles(c) { frac += c * 3; clk += frac >> 2; frac &= 3; if (clk >= nextEvt) events(); },
+      untilEvent: () => Math.ceil((nextEvt - clk) * 4 / 3),
       idle() { clk = Math.max(clk + 4, Math.min(nextEvt, sliceEnd)); if (clk >= nextEvt) events(); },
       intLevel: () => nmi ? 7 : sccIrq ? 4 : via2Irq ? 2 : via1Irq ? 1 : 0,
       resetInstruction() {
@@ -224,7 +242,7 @@ const MACII = (() => {
       if (clk >= tickAt) { tickAt += FRAME; tick(); }
       if (clk >= secAt) { secAt += CLOCK; rtc.follow(ram); via1.flag(via1.IFR_CA2); }
       adb.run(clk);
-      if (clk >= sliceEnd) CPUGLUE.stop();
+      if (clk >= sliceEnd) cpu.stop();
       schedule();
     }
 
@@ -250,9 +268,9 @@ const MACII = (() => {
       tickAt = clk + FRAME; secAt = clk + CLOCK; sndAt = clk + LINE;
       halted = 0;
       via1.reset(clk); via2.reset(clk); scc.reset(); iwm.reset(); scsi.reset(); asc.reset(); adb.reset(); card.reset();
-      overlay = true; mode32 = true; fastRam();
-      if (CPUGLUE.fpu) CPUGLUE.fpu.reset();
-      CPUGLUE.reset();
+      overlay = true; setMode32(true); fastRam();
+      if (cpu.fpu) cpu.fpu.reset();
+      cpu.reset();
       schedule();
     }
 
@@ -260,15 +278,15 @@ const MACII = (() => {
       if (halted) return;
       sliceEnd = clk + cycles;
       schedule();
-      CPUGLUE.run();
+      cpu.run();
     }
 
-    CPUGLUE.init(bus, 68020);
-    if (typeof FPU !== 'undefined') CPUGLUE.fpu = FPU.create();
+    cpu.init(bus, 68020);
+    if (typeof FPU !== 'undefined') cpu.fpu = FPU.create({ cpu });
 
     return {
       model: 'II', CLOCK, FRAME, W: card.W, H: card.H,
-      loadRom(bytes) { rom = new Uint8Array(0x40000); rom.set(bytes.subarray(0, 0x40000)); romMask = 0x3ffff; },
+      loadRom(bytes) { rom.fill(0); rom.set(bytes.subarray(0, 0x40000)); },
       reset, run,
       runFrame() { run(FRAME); },
       render(px, full) { return card.render(px, full); },
@@ -279,7 +297,7 @@ const MACII = (() => {
       },
       key(code, down) { adb.key(code, down); },
       keyMap: ADB.MAP,
-      interrupt(on) { nmi = on; CPUGLUE.irqChanged(); },
+      interrupt(on) { nmi = on; cpu.irqChanged(); },
       insert(n, disk) { iwm.insert(n, disk); },
       eject(n) { return iwm.eject(n); },
       drives: iwm.drives,
@@ -289,7 +307,7 @@ const MACII = (() => {
       get clock() { return clk; },
       get frames() { return frames; },
       get halted() { return halted; },
-      ram, rtc, via: via1, via2, asc, card, adb, cpu: CPUGLUE
+      ram, rtc, via: via1, via2, asc, card, adb, cpu
     };
   }
 

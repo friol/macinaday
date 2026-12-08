@@ -1,10 +1,12 @@
 // Headless boot test in Node: runs the emulator without a browser and saves the Mac screen.
 // Usage: node tools/boot.js <rom> [disk] [seconds] [out.png] [script.js] (a disk that is not a floppy image goes on SCSI ID 0)
+// CORE=sae: the Mac Plus on SAE instead of the WebAssembly core.
 // The optional script runs after loading: it gets `mac` and `at(seconds, fn)` to schedule input.
 const fs = require('fs'), path = require('path'), vm = require('vm'), zlib = require('zlib');
 const dir = path.resolve(__dirname, '../js');
-for (const f of ['vendor/sae-cpu.js', 'cpu-glue.js', 'floppy.js', 'iwm.js', 'via.js', 'rtc.js', 'keyboard.js', 'adb.js', 'cuda.js', 'scsi.js', 'esp.js', 'scc.js', 'asc.js', 'video-card.js', 'dafb.js', 'civic.js', 'fpu.js', 'mac.js', 'macii.js', 'quadra.js', 'quadraav.js'].filter(f => fs.existsSync(path.join(dir, f))))
+for (const f of ['vendor/sae-cpu.js', 'cpu-glue.js', 'cpu-wasm-bin.js', 'cpu-wasm.js', 'floppy.js', 'iwm.js', 'via.js', 'rtc.js', 'keyboard.js', 'adb.js', 'cuda.js', 'scsi.js', 'esp.js', 'scc.js', 'asc.js', 'video-card.js', 'dafb.js', 'civic.js', 'fpu.js', 'mac.js', 'macii.js', 'quadra.js', 'quadraav.js'].filter(f => fs.existsSync(path.join(dir, f))))
   vm.runInThisContext(fs.readFileSync(path.join(dir, f), 'utf8'), { filename: f });
+
 
 const [romPath, diskPath, secs = '20', out = 'boot.png', script] = process.argv.slice(2);
 if (!romPath) { console.log('usage: node tools/boot.js <rom> [disk] [seconds] [out.png] [script.js]'); process.exit(1); }
@@ -12,7 +14,7 @@ if (!romPath) { console.log('usage: node tools/boot.js <rom> [disk] [seconds] [o
 const soundFrames = [];
 const romBytes = new Uint8Array(fs.readFileSync(romPath));
 const Machine = romBytes.length >= 0x200000 ? QUADRAAV : romBytes.length >= 0x100000 ? QUADRA : romBytes.length >= 0x40000 ? MACII : MAC;   // 2 MB: Quadra 840AV, 1 MB: Quadra 700, 256 KB: Mac II
-const mac = Machine.create({ ramSize: (parseInt(process.env.RAM_MB || (Machine === QUADRA || Machine === QUADRAAV ? '8' : '4')) * 1048576), screen: process.env.SCREEN,
+const mac = Machine.create({ core: process.env.CORE, ramSize: (parseInt(process.env.RAM_MB || (Machine === QUADRA || Machine === QUADRAAV ? '8' : '4')) * 1048576), screen: process.env.SCREEN,
   hooks: {
     ejected: (n, d) => { global.ej = d; console.log('[eject] drive', n, d && d.name); },
     halted: id => console.log('[halt]', id),
@@ -72,15 +74,16 @@ global.savePng = savePng;
 // Debug helpers for scripts: disassemble n instructions at addr, dump the registers.
 global.dis = (addr, n) => {
   const start = Math.max(0, addr - 0x10), snap = new Uint8Array(0x400);
-  for (let i = 0; i < snap.length; i++) snap[i] = CPUGLUE.bus.r8((start + i) & CPUGLUE.mask);
+  for (let i = 0; i < snap.length; i++) snap[i] = mac.cpu.bus.r8((start + i) & mac.cpu.mask);
+  if (!SAER.cpu) { SAER.cpu = new SAEO_CPU(); SAER.cpu.setup(); }   // the disassembler of SAE, also with the WebAssembly core
   const keep = SAER_Memory_getBank, keepLog = SAEF_log;
   SAER_Memory_getBank = () => ({ baseaddr: snap, start });
   SAEF_log = function () { console.log(sprintf.apply(null, arguments)); };
   try { SAER.cpu.diss(addr, n || 8); } finally { SAER_Memory_getBank = keep; SAEF_log = keepLog; }
 };
 global.regs = () => {
-  const r = CPUGLUE.regs(), h = v => (v >>> 0).toString(16).padStart(8, '0');
-  console.log('PC', h(CPUGLUE.pc()), 'SR mask', r.intmask, 's', r.s, '\nD', Array.from(r.d).map(h).join(' '), '\nA', Array.from(r.a).map(h).join(' '));
+  const r = mac.cpu.regs(), h = v => (v >>> 0).toString(16).padStart(8, '0');
+  console.log('PC', h(mac.cpu.pc()), 'SR mask', r.intmask, 's', r.s, '\nD', Array.from(r.d).map(h).join(' '), '\nA', Array.from(r.a).map(h).join(' '));
 };
 
 const total = Math.round(parseFloat(secs) * 60.15);

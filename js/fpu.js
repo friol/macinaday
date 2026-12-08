@@ -16,23 +16,25 @@ const FPU = (() => {
   for (let i = 0; i <= 13; i++) CONST[0x32 + i] = Math.pow(10, i === 0 ? 0 : Math.pow(2, i - 1));
 
   // opts.m040: the 68040's built-in FPU (its FSAVE idle frame is $41000000, 4 bytes).
+  // opts.cpu: the CPU whose registers and memory it uses (CPUWASM); default SAE (CPUGLUE).
   function create(opts) {
     const m040 = !!(opts && opts.m040);
     const fp = new Float64Array(8).fill(NaN);
     let fpcr = 0, fpsr = 0, fpiar = 0, used = false;
-    const g = CPUGLUE;
+    const c = opts && opts.cpu && opts.cpu.wasm ? opts.cpu : null;
+    const g = c || CPUGLUE;
     let pc = 0;
 
-    const rd8 = a => SAER_Memory_get8(a >>> 0);
-    const rd16 = a => SAER_Memory_get16(a >>> 0);
-    const rd32 = a => SAER_Memory_get32(a >>> 0);
-    const wr8 = (a, v) => SAER_Memory_put8(a >>> 0, v & 0xff);
-    const wr16 = (a, v) => SAER_Memory_put16(a >>> 0, v & 0xffff);
-    const wr32 = (a, v) => SAER_Memory_put32(a >>> 0, v >>> 0);
+    const rd8 = c ? c.rd8 : a => SAER_Memory_get8(a >>> 0);
+    const rd16 = c ? c.rd16 : a => SAER_Memory_get16(a >>> 0);
+    const rd32 = c ? c.rd32 : a => SAER_Memory_get32(a >>> 0);
+    const wr8 = c ? c.wr8 : (a, v) => SAER_Memory_put8(a >>> 0, v & 0xff);
+    const wr16 = c ? c.wr16 : (a, v) => SAER_Memory_put16(a >>> 0, v & 0xffff);
+    const wr32 = c ? c.wr32 : (a, v) => SAER_Memory_put32(a >>> 0, v >>> 0);
     const next16 = () => { const v = rd16(pc); pc = (pc + 2) >>> 0; return v; };
     const next32 = () => { const v = rd32(pc); pc = (pc + 4) >>> 0; return v; };
     const sx16 = v => (v << 16) >> 16, sx8 = v => (v << 24) >> 24;
-    const R = () => SAER_CPU_regs;
+    const R = c ? c.regs : () => SAER_CPU_regs;
 
     /* ---------- effective addresses ---------- */
     // Returns { kind: 'd'|'a'|'m', n, addr }. size is the operand size, for (An)+ / -(An)

@@ -14,9 +14,14 @@ const MAC = (() => {
     opts = opts || {};
     const hooks = opts.hooks || {};    // sound(Float32Array), ejected(drive, disk), activity(drive, kind), pram(bytes), halted(id)
     const ramSize = opts.ramSize || 4 * 1024 * 1024;
-    const ram = new Uint8Array(ramSize);
+    // The CPU: the WebAssembly core (Musashi, js/cpu-wasm.js) when there is one, else SAE
+    // (opts.core = 'sae' forces it). RAM and ROM come from the CPU when it reaches them directly.
+    const cpu = opts.core !== 'sae' && typeof CPUWASM !== 'undefined' && CPUWASM.available() ? CPUWASM : CPUGLUE;
+    if (cpu.newMachine) cpu.newMachine();
+    const alloc = n => cpu.alloc ? cpu.alloc(n) : new Uint8Array(n);
+    const ram = alloc(ramSize);
     const ramMask = ramSize - 1;
-    let rom = new Uint8Array(0x20000), romMask = 0x1ffff;
+    const rom = alloc(0x20000), romMask = 0x1ffff;
 
     let clk = 0;                       // CPU clock count since power on
     let sliceEnd = 0, nextEvt = 0, vblAt = 0, secAt = 0, resetAt = 0;
@@ -38,7 +43,7 @@ const MAC = (() => {
       portB(v) { portB = v; rtc.port(v); },
       inA: () => 0x80,                                 // PA7: SCC wait/request idle
       inB: () => (rtc.data() ? 1 : 0) | (mouseDown ? 0 : 0x08) | (((clk % LINE) >= 256) ? 0x40 : 0) | 0x30,
-      irq(on) { viaIrq = on; CPUGLUE.irqChanged(); },
+      irq(on) { viaIrq = on; cpu.irqChanged(); },
       srOut(b) { kbd.srOut(b); schedule(); },
       srRead() { }
     });
@@ -58,7 +63,7 @@ const MAC = (() => {
     let sccIrq = false;
     const scc = SCC.create({
       now: () => clk, cpuClock: CLOCK,
-      irq(on) { sccIrq = on; CPUGLUE.irqChanged(); },
+      irq(on) { sccIrq = on; cpu.irqChanged(); },
       tx: (ch, b, at) => hooks.serial && hooks.serial(ch, b, at),
       schedule: () => schedule()
     });
@@ -117,6 +122,7 @@ const MAC = (() => {
         ioW8(a, v >> 8); ioW8(a + 1, v & 0xff);
       },
       cycles(c) { clk += c; if (clk >= nextEvt) events(); },
+      untilEvent: () => nextEvt - clk,
       idle() { clk = Math.max(clk + 4, Math.min(nextEvt, sliceEnd)); if (clk >= nextEvt) events(); },
       // Levels 1 (VIA), 2 (SCC, which masks the VIA: there is never a level 3, whose
       // vector is a bare RTE on the Mac) and 4 (interrupt switch).
@@ -143,7 +149,7 @@ const MAC = (() => {
       if (clk >= vblAt) { soundLines(vblAt - 1); vblAt += FRAME; vbl(); }
       if (clk >= secAt) { secAt += CLOCK; rtc.follow(ram); via.flag(via.IFR_CA2); }
       kbd.run(clk);
-      if (clk >= sliceEnd) CPUGLUE.stop();
+      if (clk >= sliceEnd) cpu.stop();
       schedule();
     }
 
@@ -184,7 +190,15 @@ const MAC = (() => {
     }
 
     // RAM at 0 for the CPU's fast path, unless the ROM overlay is there.
-    function fastRam() { CPUGLUE.setRam(overlay ? null : ram, ramSize); }
+    function fastRam() {
+      cpu.setRam(overlay ? null : ram, ramSize);
+      if (cpu.map) {                     // the WebAssembly core's page map
+        const m24 = { mode24: true };    // 68000: 24 address lines
+        cpu.map(0, 0x400000, overlay ? rom : ram, overlay ? null : ram, m24);
+        cpu.map(0x400000, 0x440000, rom, null, m24);
+        cpu.map(0x600000, 0x800000, overlay ? ram : null, overlay ? ram : null, m24);
+      }
+    }
 
     /* ---- public ---- */
     function reset() {
@@ -195,7 +209,7 @@ const MAC = (() => {
       halted = 0;
       via.reset(clk); scc.reset(); iwm.reset(); kbd.reset(); scsi.reset();
       overlay = true; fastRam();
-      CPUGLUE.reset();
+      cpu.reset();
       schedule();
     }
 
@@ -204,17 +218,16 @@ const MAC = (() => {
       if (halted) return;
       sliceEnd = clk + cycles;
       schedule();
-      CPUGLUE.run();
+      cpu.run();
     }
 
-    CPUGLUE.init(bus);
+    cpu.init(bus);
 
     return {
       CLOCK, FRAME, W, H,
       loadRom(bytes) {
-        rom = new Uint8Array(0x20000);
+        rom.fill(0);
         rom.set(bytes.subarray(0, 0x20000));
-        romMask = 0x1ffff;
       },
       reset, run,
       runFrame() { run(FRAME); },
@@ -226,7 +239,7 @@ const MAC = (() => {
         if (down !== undefined) mouseDown = down;
       },
       key(code, down) { kbd.key(code, down); },
-      interrupt(on) { nmi = on; CPUGLUE.irqChanged(); },
+      interrupt(on) { nmi = on; cpu.irqChanged(); },
       insert(n, disk) { iwm.insert(n, disk); },
       eject(n) { return iwm.eject(n); },
       drives: iwm.drives,
@@ -236,7 +249,7 @@ const MAC = (() => {
       get clock() { return clk; },
       get frames() { return frames; },
       get halted() { return halted; },
-      ram, rtc, via, cpu: CPUGLUE
+      ram, rtc, via, cpu
     };
   }
 

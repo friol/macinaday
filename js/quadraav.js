@@ -38,8 +38,13 @@ const QUADRAAV = (() => {
     opts = opts || {};
     const hooks = opts.hooks || {};
     const ramSize = opts.ramSize || 8 * 1024 * 1024;
-    const ram = new Uint8Array(ramSize);
-    let rom = new Uint8Array(0x200000), romMask = 0x1fffff;
+    // The CPU: the WebAssembly core (js/cpu-wasm.js) when there is one, else SAE (opts.core =
+    // 'sae' forces it). RAM and ROM come from the CPU when it reaches them directly.
+    const cpu = opts.core !== 'sae' && typeof CPUWASM !== 'undefined' && CPUWASM.available() ? CPUWASM : CPUGLUE;
+    if (cpu.newMachine) cpu.newMachine();
+    const alloc = n => cpu.alloc ? cpu.alloc(n) : new Uint8Array(n);
+    const ram = alloc(ramSize);
+    const rom = alloc(0x200000), romMask = 0x1fffff;
 
     let clk = 0, frac = 0;
     let sliceEnd = 0, nextEvt = 0, tickAt = 0, secAt = 0, sndAt = 0, frameAt = 0, resetAt = 0;
@@ -64,13 +69,13 @@ const QUADRAAV = (() => {
       portB(v) { cuda.portB(v); },
       inA: () => 0x80,
       inB: () => cuda.treqBit() | 0x80,
-      irq(on) { via1Irq = on; CPUGLUE.irqChanged(); },
+      irq(on) { via1Irq = on; cpu.irqChanged(); },
       srOut() { }, srRead() { }
     });
     const cuda = CUDA.create({
       via: via1, now: () => clk, clock: CLOCK, rtc,
-      powerOff() { halted = -1; hooks.powerOff && hooks.powerOff(); CPUGLUE.stop(); },
-      restart() { pendingReset = true; CPUGLUE.stop(); },
+      powerOff() { halted = -1; hooks.powerOff && hooks.powerOff(); cpu.stop(); },
+      restart() { pendingReset = true; cpu.stop(); },
       trace: hooks.cudaTrace
     });
     let pendingReset = false;
@@ -81,7 +86,7 @@ const QUADRAAV = (() => {
     });
     const scc = SCC.create({
       now: () => clk, cpuClock: CLOCK,
-      irq(on) { sccIrq = on; CPUGLUE.irqChanged(); },
+      irq(on) { sccIrq = on; cpu.irqChanged(); },
       tx: (ch, b, at) => hooks.serial && hooks.serial(ch, b, at),
       schedule: () => schedule()
     });
@@ -101,14 +106,14 @@ const QUADRAAV = (() => {
     function via2Update() {
       if ((slotIrqs & 0x7f) !== 0x7f) ifr2 |= 2; else ifr2 &= ~2;
       const on = (ifr2 & ier2 & 0x7f) !== 0;
-      if (on !== via2Irq) { via2Irq = on; CPUGLUE.irqChanged(); }
+      if (on !== via2Irq) { via2Irq = on; cpu.irqChanged(); }
     }
     function levels() {
       l3if = (l3if & l3ier & 0x01) ? l3if | 0x80 : l3if & ~0x80;
       l4if = (l4if & l4ier & 0x0f) ? l4if | 0x80 : l4if & ~0x80;
       l5if = (l5if & l5ier & 0x03) ? l5if | 0x80 : l5if & ~0x80;
       l6if = (l6if & l6ier & 0x07) ? l6if | 0x80 : l6if & ~0x80;
-      CPUGLUE.irqChanged();
+      cpu.irqChanged();
     }
     function dmaIrqs() {
       dmaIrqStat = 0;
@@ -345,7 +350,15 @@ const QUADRAAV = (() => {
       ioW8(o, v >> 8);
     }
 
-    function fastRam() { CPUGLUE.setRam(overlay ? null : ram, ramSize); }
+    // The WebAssembly core reaches RAM and ROM itself through its page map. While the overlay
+    // is on, the ROM's own space goes through the bus, whose first read there turns it off.
+    function fastRam() {
+      cpu.setRam(overlay ? null : ram, ramSize);
+      if (!cpu.map) return;
+      cpu.map(0, 0x40000000, overlay ? rom : null, null);
+      if (!overlay) cpu.map(0, ramSize, ram, ram);
+      cpu.map(0x40000000, 0x50000000, overlay ? null : rom, null);
+    }
     function romOn() { if (overlay) { overlay = false; fastRam(); } }
 
     const bus = {
@@ -383,6 +396,7 @@ const QUADRAAV = (() => {
       // The core counts 68000 clocks; a 68040 at 40 MHz does the same work in far fewer
       // (time base 15.67 MHz: about 5/32).
       cycles(c) { frac += c * 5; clk += frac >> 5; frac &= 31; if (clk >= nextEvt) events(); },
+      untilEvent: () => Math.ceil(((nextEvt - clk) * 32 - frac) / 5),
       idle() { clk = Math.max(clk + 4, Math.min(nextEvt, sliceEnd)); if (clk >= nextEvt) events(); },
       intLevel() {
         if (nmi) return 7;
@@ -413,7 +427,7 @@ const QUADRAAV = (() => {
       if (clk >= secAt) { secAt += CLOCK; rtc.follow(ram); cuda.second(); }
       scsi.advance(clk);
       cuda.run(clk);
-      if (clk >= sliceEnd) CPUGLUE.stop();
+      if (clk >= sliceEnd) cpu.stop();
       schedule();
     }
 
@@ -446,8 +460,8 @@ const QUADRAAV = (() => {
       armFrame();
       via1.reset(clk); scc.reset(); scsi.reset(); cuda.reset(); video.reset();
       overlay = true; fastRam();
-      if (CPUGLUE.fpu) CPUGLUE.fpu.reset();
-      CPUGLUE.reset();
+      if (cpu.fpu) cpu.fpu.reset();
+      cpu.reset();
       schedule();
     }
 
@@ -455,16 +469,16 @@ const QUADRAAV = (() => {
       if (halted) return;
       sliceEnd = clk + cycles;
       schedule();
-      CPUGLUE.run();
+      cpu.run();
       if (pendingReset) reset();
     }
 
-    CPUGLUE.init(bus, 68040);
-    if (typeof FPU !== 'undefined') CPUGLUE.fpu = FPU.create({ m040: true });
+    cpu.init(bus, 68040);
+    if (typeof FPU !== 'undefined') cpu.fpu = FPU.create({ m040: true, cpu });
 
     return {
       model: 'Q840AV', CLOCK, FRAME, W: video.W, H: video.H,
-      loadRom(bytes) { rom = new Uint8Array(0x200000); rom.set(bytes.subarray(0, 0x200000)); romMask = 0x1fffff; },
+      loadRom(bytes) { rom.fill(0); rom.set(bytes.subarray(0, 0x200000)); },
       reset, run,
       runFrame() { run(FRAME); },
       render(px, full) { return video.render(px, full); },
@@ -475,7 +489,7 @@ const QUADRAAV = (() => {
       },
       key(code, down) { cuda.key(code, down); },
       keyMap: ADB.MAP,
-      interrupt(on) { nmi = on; CPUGLUE.irqChanged(); },
+      interrupt(on) { nmi = on; cpu.irqChanged(); },
       insert() { return false; },
       eject() { return null; },
       drives: [],
@@ -485,7 +499,7 @@ const QUADRAAV = (() => {
       get clock() { return clk; },
       get frames() { return frames; },
       get halted() { return halted; },
-      ram, rtc, via: via1, video, cuda, cpu: CPUGLUE,
+      ram, rtc, via: via1, video, cuda, cpu,
       psc: { get ifr2() { return ifr2; }, get ier2() { return ier2; }, get l4() { return [l4if, l4ier]; }, get l6() { return [l6if, l6ier]; }, dmaCmd, dmaCnt, dmaAddr, dmaCtrl }
     };
   }
