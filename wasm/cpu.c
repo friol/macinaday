@@ -16,6 +16,10 @@
 // - 68040 MMU (transparent translation registers, 3-level tables, 4K/8K pages, U/M bits,
 //   a translation cache per 4K page), MOVEC with its registers and CACR, CINV/CPUSH (no
 //   caches: nothing), PFLUSH, PTEST, MOVE16; privileged ones in user mode: privilege violation.
+// - 68030 MMU (Macs with a 68030 use it for 24-bit mode): TC, CRP, SRP, TT0/TT1, MMUSR;
+//   tables of up to four levels with short and long descriptors, early termination, indirect
+//   descriptors, limits, WP/S, U and M bits; PMOVE, PFLUSH, PLOAD, PTEST (coprocessor 0).
+//   Musashi's own PMMU is left off (it has no faults, transparent registers or PTEST).
 // - Line F instructions of coprocessor 1 go to the FPU in JavaScript (js/fpu.js).
 // - _CursorDeviceDispatch ($AADB) where the system has none (see js/cpu-glue.js).
 // - Cycles: the 68000 table for every model (as SAE counts), which the machines scale.
@@ -94,14 +98,22 @@ static void p_w32(uint32_t a, uint32_t v) {
 /* ---- 68040 MMU ---- */
 // Same as MMU040 in js/cpu-glue.js: see there.
 static struct { uint32_t tc, itt0, itt1, dtt0, dtt1, mmusr, urp, srp, cacr; } M;
-static int is040, mmuOn, walkFault;
+static int is040, is030, mmuOn, walkFault, mmuCache = 1;
+static int64_t mmu_walk030(uint32_t a, int sup, int write, int inst, int touch);
+static struct { uint32_t tc, crph, crpl, srph, srpl, tt0, tt1, mmusr; } M3;
 #define NTC 4096
 static int32_t tag[6 * NTC];
 static uint32_t val[6 * NTC];
 static uint32_t walkSr;
 
 static void mmu_flush(void) { for (int i = 0; i < 6 * NTC; i++) tag[i] = -1; }
-static void mmu_update(void) { mmuOn = is040 && (M.tc & 0x8000) != 0; mmu_flush(); }
+static void mmu_update(void) {
+  if (is030) {
+    mmuOn = ((M3.tc | M3.tt0 << 16 | M3.tt1 << 16) & 0x80000000) != 0;
+    mmuCache = ((M3.tc >> 20) & 15) >= 12;                // pages of 4K or more
+  } else { mmuOn = is040 && (M.tc & 0x8000) != 0; mmuCache = 1; }
+  mmu_flush();
+}
 
 static int tt_match(uint32_t tt, uint32_t a, int sup) {
   if (!(tt & 0x8000)) return 0;
@@ -151,14 +163,20 @@ static int64_t mmu_walk(uint32_t a, int sup, int write, int inst, int touch) {
   return walkFault ? -1 : phys;
 }
 // kind: 0 read, 1 write, 2 instruction fetch; size in bytes (for the fault frame).
-static uint32_t mmu_xlate(uint32_t a, int kind, int size) {
+// The table walk is kept out of line, the cache lookup in line (it is in every memory access
+// of the core while the MMU is on).
+__attribute__((noinline)) static uint32_t mmu_miss(uint32_t a, int kind, int size, int sup, uint32_t page, int i);
+static inline uint32_t mmu_xlate(uint32_t a, int kind, int size) {
   int sup = FLAG_S != 0;
   uint32_t page = a >> 12;
   int i = ((sup ? 3 : 0) + kind) * NTC + (page & (NTC - 1));
   if (tag[i] == (int32_t)page) return val[i] | (a & 0xfff);
-  int64_t p = mmu_walk(a, sup, kind == 1, kind == 2, 1);
+  return mmu_miss(a, kind, size, sup, page, i);
+}
+static uint32_t mmu_miss(uint32_t a, int kind, int size, int sup, uint32_t page, int i) {
+  int64_t p = is030 ? mmu_walk030(a, sup, kind == 1, kind == 2, 1) : mmu_walk(a, sup, kind == 1, kind == 2, 1);
   if (p < 0) { bus_error(a, kind != 1, size, 1, kind == 2); return 0; }
-  tag[i] = page; val[i] = (uint32_t)p & ~0xfff;
+  if (mmuCache) { tag[i] = page; val[i] = (uint32_t)p & ~0xfff; }
   return (uint32_t)p;
 }
 static int mmu_reg(unsigned cr) { return cr == 2 || (cr >= 3 && cr <= 7) || (cr >= 0x805 && cr <= 0x807); }
@@ -176,6 +194,67 @@ static void mmu_set(unsigned cr, uint32_t v) {
   else if (cr != 0x805) v &= 0xffffe364;
   *mmu_regp(cr) = v;
   if (cr != 2 && cr != 0x805) mmu_update();
+}
+
+/* ---- 68030 MMU ---- */
+// TC: E (31), SRE (25), FCL (24, not done), PS (23-20), IS (19-16), TIA-TID (15-0).
+// MMUSR after a walk: B 15, L 14, S 13, W 11, I 10, M 9, T 6, N (levels) 2-0.
+static uint32_t lastDesc;
+static int tt030(uint32_t tt, uint32_t a, int fc, int write) {
+  if (!(tt & 0x8000)) return 0;
+  if ((((a >> 24) ^ (tt >> 24)) & ~(tt >> 16) & 0xff) != 0) return 0;
+  if ((((uint32_t)fc ^ (tt >> 4)) & ~tt & 7) != 0) return 0;
+  return (tt & 0x100) || ((tt >> 9) & 1) == (uint32_t)!write;         // RWM, or R/W matches
+}
+static int64_t mmu_walk030(uint32_t a, int sup, int write, int inst, int touch) {
+  walkFault = 0; M3.mmusr = 0;
+  int fc = (sup ? 4 : 0) | (inst ? 2 : 1);
+  if (tt030(M3.tt0, a, fc, write) || tt030(M3.tt1, a, fc, write)) { M3.mmusr = 0x40; return a; }
+  uint32_t tc = M3.tc;
+  if (!(tc & 0x80000000)) return a;
+  int srp = sup && (tc & 0x02000000);
+  uint32_t hi = srp ? M3.srph : M3.crph, lo = srp ? M3.srpl : M3.crpl;
+  if ((hi & 3) == 1) return a;                                         // root: no tables
+  if ((hi & 3) == 0) { walkFault = 1; M3.mmusr = 0x400; return -1; }
+  int ti[5] = { (tc >> 12) & 15, (tc >> 8) & 15, (tc >> 4) & 15, tc & 15, 0 };
+  int shift = (tc >> 16) & 15, size = (hi & 3) == 3 ? 8 : 4, lim = 1, wp = 0, sv = 0;
+  uint32_t lu = hi >> 31, limit = (hi >> 16) & 0x7fff, table = lo & 0xfffffff0;
+  for (int level = 0; level < 4 && ti[level]; level++) {
+    uint32_t idx = (uint32_t)(a << shift) >> (32 - ti[level]);
+    shift += ti[level];
+    if (lim && (lu ? idx < limit : idx > limit)) { walkFault = 1; M3.mmusr = 0x4400 | level; return -1; }
+    uint32_t da = table + idx * size, d0 = p_r32(da), d1 = size == 8 ? p_r32(da + 4) : 0;
+    lastDesc = da;
+    int last = level == 3 || !ti[level + 1];
+    if ((d0 & 3) >= 2 && last) {                                       // indirect: DT = the page descriptor's size
+      da = (size == 8 ? d1 : d0) & 0xfffffffc;
+      size = (d0 & 3) == 3 ? 8 : 4;
+      d0 = p_r32(da); d1 = size == 8 ? p_r32(da + 4) : 0;
+      lastDesc = da;
+      if ((d0 & 3) != 1) { walkFault = 1; M3.mmusr = 0x400 | (level + 1); return -1; }
+    }
+    if ((d0 & 3) == 0) { walkFault = 1; M3.mmusr = 0x400 | (level + 1); return -1; }
+    wp |= d0 & 4;
+    if (size == 8) sv |= d0 & 0x100;
+    if ((d0 & 3) == 1) {                                               // page (or early termination)
+      int fault = sv && !sup ? 3 : write && wp ? 2 : 0;
+      if (touch && !fault) {
+        uint32_t upd = d0 | 8 | (write ? 0x10 : 0);
+        if (upd != d0) { p_w32(da, upd); d0 = upd; }
+      }
+      uint32_t mask = shift >= 32 ? 0 : 0xffffffffu >> shift;
+      uint32_t phys = (((size == 8 ? d1 : d0) & 0xffffff00) & ~mask) | (a & mask);
+      M3.mmusr = (sv && !sup ? 0x2000 : 0) | (wp ? 0x800 : 0) | ((d0 & 0x10) ? 0x200 : 0) | (level + 1);
+      if (fault) { walkFault = fault; return -1; }
+      return phys;
+    }
+    if (touch && !(d0 & 8)) p_w32(da, d0 | 8);                        // table: used
+    table = (size == 8 ? d1 : d0) & 0xfffffff0;
+    lim = size == 8; lu = d0 >> 31; limit = (d0 >> 16) & 0x7fff;
+    size = (d0 & 3) == 3 ? 8 : 4;
+  }
+  walkFault = 1; M3.mmusr = 0x400;                                     // tables end without a page
+  return -1;
 }
 
 /* ---- the core's memory interface ---- */
@@ -247,12 +326,15 @@ static void bus_error(uint32_t addr, int read, int size, int atc, int inst) {
   } else if (CPU_TYPE_IS_EC020_PLUS(CPU_TYPE)) {
     // Long bus fault, format $B (92 bytes): SSW at +10 (DF, RW, size, function code), the
     // fault address at +16.
-    uint32_t ssw = 0x100 | (read ? 0x40 : 0) | (size == 1 ? 0x10 : size == 2 ? 0x20 : 0) | ((sr & 0x2000) ? 5 : 1);
+    // An instruction fetch: a fault on stage B (FB, RB) with its address at +36.
+    uint32_t ssw = inst ? 0x5000 | ((sr & 0x2000) ? 6 : 2)
+      : 0x100 | (read ? 0x40 : 0) | (size == 1 ? 0x10 : size == 2 ? 0x20 : 0) | ((sr & 0x2000) ? 5 : 1);
     uint32_t n = REG_A[7] - 92;
     REG_A[7] = n;
     for (int i = 8; i < 92; i += 4) m68ki_write_32(n + i, 0);
     m68ki_write_16(n, sr); m68ki_write_32(n + 2, REG_PPC); m68ki_write_16(n + 6, 0xb008);
     m68ki_write_16(n + 10, ssw); m68ki_write_32(n + 16, addr);
+    if (inst) m68ki_write_32(n + 36, addr);
   } else {
     m68ki_stack_frame_1000(REG_PPC, sr, EXCEPTION_BUS_ERROR);
   }
@@ -323,8 +405,98 @@ static int op040(uint32_t op) {
   }
   return 0;
 }
+// 68030 MMU instructions: $F000-$F03F with an extension word.
+// The operand's address for a memory mode (bytes: its size, for (An)+ and -(An)). Not
+// Musashi's READ_EA_xx of its FPU: they would bring printf into the module.
+static uint32_t ea_addr_n(uint32_t ea, int bytes) {
+  uint32_t r = ea & 7, a;
+  switch (ea >> 3) {
+    case 2: return REG_A[r];
+    case 3: a = REG_A[r]; REG_A[r] += bytes; return a;
+    case 4: REG_A[r] -= bytes; return REG_A[r];
+    case 5: return REG_A[r] + (int16_t)m68ki_read_imm_16();
+    case 6: return m68ki_get_ea_ix(REG_A[r]);
+    case 7:
+      switch (r) {
+        case 0: return (uint32_t)(int16_t)m68ki_read_imm_16();
+        case 1: return m68ki_read_imm_32();
+        case 2: a = REG_PC; return a + (int16_t)m68ki_read_imm_16();
+        case 3: return m68ki_get_ea_ix(REG_PC);
+      }
+  }
+  return 0;
+}
+static uint32_t ea_addr(uint32_t ea) { return ea_addr_n(ea, 0); }   // control modes
+static uint64_t ea_read(uint32_t ea, int bytes) {
+  if ((ea >> 3) == 0) return bytes == 2 ? REG_D[ea & 7] & 0xffff : REG_D[ea & 7];
+  if ((ea >> 3) == 1) return REG_A[ea & 7];
+  if (ea == 0x3c) {                                 // #immediate
+    if (bytes == 2) return m68ki_read_imm_16();
+    uint64_t v = m68ki_read_imm_32();
+    return bytes == 8 ? v << 32 | m68ki_read_imm_32() : v;
+  }
+  uint32_t a = ea_addr_n(ea, bytes);
+  if (bytes == 2) return m68ki_read_16(a);
+  if (bytes == 4) return m68ki_read_32(a);
+  return (uint64_t)m68ki_read_32(a) << 32 | m68ki_read_32(a + 4);
+}
+static void ea_write(uint32_t ea, int bytes, uint64_t v) {
+  if ((ea >> 3) == 0) { uint32_t *d = &REG_D[ea & 7]; *d = bytes == 2 ? (*d & 0xffff0000) | (v & 0xffff) : (uint32_t)v; return; }
+  if ((ea >> 3) == 1) { REG_A[ea & 7] = (uint32_t)v; return; }
+  uint32_t a = ea_addr_n(ea, bytes);
+  if (bytes == 2) m68ki_write_16(a, (uint32_t)v);
+  else if (bytes == 4) m68ki_write_32(a, (uint32_t)v);
+  else { m68ki_write_32(a, (uint32_t)(v >> 32)); m68ki_write_32(a + 4, (uint32_t)v); }
+}
+static uint32_t fc_of(uint32_t f) {
+  if (f & 0x10) return f & 7;                     // immediate
+  if (f & 8) return REG_D[f & 7] & 7;             // Dn
+  return f & 1 ? REG_DFC : REG_SFC;
+}
+static void op030(uint32_t op) {
+  if (!FLAG_S) { m68ki_exception_privilege_violation(); return; }
+  uint32_t ext = m68ki_read_imm_16(), ea = op & 0x3f, type = ext >> 13;
+  if (type == 1) {                                // PFLUSH, PLOAD
+    if (((ext >> 10) & 7) == 0) {                 // PLOAD: walk now (sets U and M)
+      uint32_t fc = fc_of(ext & 0x1f);
+      mmu_walk030(ea_addr(ea), (fc & 4) != 0, !(ext & 0x200), (fc & 3) == 2, 1);
+    } else if (((ext >> 10) & 7) == 6) ea_addr(ea);       // (with an address: all the same)
+    mmu_flush();
+    return;
+  }
+  if (type == 4) {                                // PTEST
+    uint32_t fc = fc_of(ext & 0x1f), a = ea_addr(ea);
+    mmu_walk030(a, (fc & 4) != 0, !(ext & 0x200), (fc & 3) == 2, 0);
+    if (ext & 0x100) REG_A[(ext >> 5) & 7] = lastDesc;
+    return;
+  }
+  int rd = (ext & 0x200) != 0, reg = (ext >> 10) & 7;  // rd: from the MMU register to <ea>
+  if (type == 3) {                                // PMOVE MMUSR
+    if (rd) ea_write(ea, 2, M3.mmusr); else M3.mmusr = (uint32_t)ea_read(ea, 2);
+    return;
+  }
+  if (type == 0 && (reg == 2 || reg == 3)) {      // PMOVE TT0/TT1
+    uint32_t *t = reg == 2 ? &M3.tt0 : &M3.tt1;
+    if (rd) ea_write(ea, 4, *t); else { *t = (uint32_t)ea_read(ea, 4) & 0xffff8777; mmu_update(); }
+    return;
+  }
+  if (type == 2) {                                // PMOVE TC, SRP, CRP
+    if (reg == 0) {
+      if (rd) ea_write(ea, 4, M3.tc); else { M3.tc = (uint32_t)ea_read(ea, 4) & 0x83ffffff; mmu_update(); }
+      return;
+    }
+    if (reg == 2 || reg == 3) {
+      uint32_t *h = reg == 2 ? &M3.srph : &M3.crph, *l = reg == 2 ? &M3.srpl : &M3.crpl;
+      if (rd) ea_write(ea, 8, (uint64_t)*h << 32 | *l);
+      else { uint64_t v = ea_read(ea, 8); *h = (uint32_t)(v >> 32) & 0xffff0003; *l = (uint32_t)v & 0xfffffff0; mmu_update(); }
+      return;
+    }
+  }
+  m68ki_exception_1111();
+}
 static void op_fline(void) {
   uint32_t op = REG_IR;
+  if (is030 && (op & 0xffc0) == 0xf000) { op030(op); return; }
   if (is040 && op >= 0xf400 && op < 0xf700 && op040(op)) return;
   if (fpuPresent && ((op >> 9) & 7) == 1) {
     int done = js_fline(op, REG_PPC, RAN());
@@ -377,6 +549,7 @@ EXPORT void cpu_init(unsigned type, int fpu) {
   m68k_init();
   m68k_set_cpu_type(type);
   is040 = type == M68K_CPU_TYPE_68040;
+  is030 = type == M68K_CPU_TYPE_68030;
   fpuPresent = fpu;
   cpu_mode24(type == M68K_CPU_TYPE_68000 || type == M68K_CPU_TYPE_68010);
   // 68000 cycle counts for every model; an instruction the 68000 lacks counts its 68020 cycles.
@@ -396,9 +569,9 @@ EXPORT void cpu_init(unsigned type, int fpu) {
   m68ki_instruction_jump_table[0x4e7b] = op_movec_cr;
   m68ki_instruction_jump_table[0xaadb] = type == M68K_CPU_TYPE_68000 ? orig_aadb : op_aadb;
   for (int i = 0xf000; i <= 0xffff; i++) m68ki_instruction_jump_table[i] = op_fline;
-  memset(&M, 0, sizeof M); mmu_update();
+  memset(&M, 0, sizeof M); memset(&M3, 0, sizeof M3); mmu_update();
 }
-EXPORT void cpu_reset(void) { memset(&M, 0, sizeof M); mmu_update(); fault = 0; m68k_pulse_reset(); }
+EXPORT void cpu_reset(void) { memset(&M, 0, sizeof M); memset(&M3, 0, sizeof M3); mmu_update(); fault = 0; m68k_pulse_reset(); }
 EXPORT int cpu_execute(int cycles) { return m68k_execute(cycles); }
 EXPORT void cpu_end(void) { m68k_end_timeslice(); }
 EXPORT void cpu_irq(unsigned level) { m68k_set_irq(level); }

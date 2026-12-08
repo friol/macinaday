@@ -16,25 +16,29 @@
     layout();
   }
 
-  // Four machines: the ROM decides which one runs (128 KB: Plus, 256 KB: Mac II, 1 MB:
-  // Quadra 700, 2 MB: Quadra 840AV). Each keeps its ROM (IndexedDB files/romKey) and its PRAM
-  // (localStorage).
+  // Five machines: the ROM decides which one runs (128 KB: Plus, 256 KB: Mac II, or the SE/30
+  // with ROM 97221136, 1 MB: Quadra 700, 2 MB: Quadra 840AV). Each keeps its ROM (IndexedDB
+  // files/romKey) and its PRAM (localStorage). superDrive: 1.44 MB floppies; oneDrive: no external drive.
   const MODELS = {
     plus: { name: 'Mac Plus', romSize: 0x20000, romKey: 'rom', pram: 'pram', Machine: () => MAC, rams: ['1', '2', '4'],
       rom: 'Macintosh Plus ROM (128 KB)' },
     ii: { name: 'Mac II', romSize: 0x40000, romKey: 'romII', pram: 'pramII', Machine: () => MACII, rams: ['1', '2', '4', '8'],
       screens: ['640x480', '800x600', '832x624', '1024x768', '1152x870'], rom: 'Macintosh II ROM (256 KB)' },
+    se30: { name: 'SE/30', romSize: 0x40000, romKey: 'romSE30', pram: 'pramSE30', Machine: () => MACII, opts: { model: 'se30' },
+      rams: ['2', '4', '8', '16', '32'], rom: 'SE/30 ROM (256 KB, checksum 97221136)', superDrive: true },
     q700: { name: 'Quadra 700', romSize: 0x100000, romKey: 'romQ700', pram: 'pramQ700', Machine: () => QUADRA, rams: ['4', '8', '16', '32'],
-      screens: ['512x384', '640x480', '832x624', '1152x870'], rom: 'Quadra 700 ROM (1 MB)' },
+      screens: ['512x384', '640x480', '832x624', '1152x870'], rom: 'Quadra 700 ROM (1 MB)', superDrive: true },
     q840av: { name: 'Quadra 840AV', romSize: 0x200000, romKey: 'romQ840AV', pram: 'pramQ840AV', Machine: () => QUADRAAV, rams: ['8', '16', '32', '64'],
-      screens: ['512x384', '640x480', '832x624', '1024x768', '1152x870'], rom: 'Quadra 840AV ROM (2 MB)', noFloppy: true }
+      screens: ['512x384', '640x480', '832x624', '1024x768', '1152x870'], rom: 'Quadra 840AV ROM (2 MB)', superDrive: true, oneDrive: true }
   };
-  const modelOfRom = n => n === 0x20000 ? 'plus' : n === 0x40000 ? 'ii' : n === 0x100000 ? 'q700' : n === 0x200000 ? 'q840av' : null;
+  const modelOfRom = b => b.length === 0x20000 ? 'plus' : b.length === 0x40000 ? (romChecksum(b) === 0x97221136 ? 'se30' : 'ii') :
+    b.length === 0x100000 ? 'q700' : b.length === 0x200000 ? 'q840av' : null;
   const KNOWN_ROMS = {
     0x4d1eeee1: 'Macintosh Plus ROM v1',
     0x4d1eeae1: 'Macintosh Plus ROM v2',
     0x4d1f8172: 'Macintosh Plus ROM v3',
     0x97851db6: 'Macintosh II ROM (800K, v1)',
+    0x97221136: 'SE/30 ROM (also II FDHD, IIx, IIcx)',
     0x420dbff3: 'Quadra 700/900 ROM',
     0x5bf10fd1: 'Quadra 660AV/840AV ROM'
   };
@@ -45,6 +49,9 @@
     disks: [null, null],                 // disk objects in the drives (also kept by the IWM)
     hds: [null, null],                   // hard disks on SCSI IDs 0 and 1: { name, data, rev, savedRev }
     hdAct: [0, 0],
+    // The CD-ROM drive on SCSI ID 3, always there (js/scsi.js, cdCommand); data = null: no disc.
+    cd: { cd: true, name: '', data: null, blockSize: 2048, changed: false },
+    cdAct: 0,
     speed: STORE.load('speed', '1'),
     ram: STORE.load('ram', '4'),
     screen: STORE.load('screen', '640x480'),           // monitor size (Mac II, Quadra)
@@ -107,7 +114,9 @@
     const pram = STORE.load(pramKey(), null);
     const M = MODELS[S.model];
     if (!M.rams.includes(S.ram)) S.ram = M.rams.includes('4') ? '4' : M.rams[0];
+    if (M.oneDrive && S.disks[1]) { keepDisk(S.disks[1]); S.disks[1] = null; updateDrives(); }   // no external drive
     const mac = M.Machine().create({
+      ...(M.opts || {}),
       ramSize: parseInt(S.ram) * 1024 * 1024,
       screen: S.screen,
       pram: pram ? Uint8Array.from(pram) : null,
@@ -116,7 +125,10 @@
         ejected: (n, disk) => onEjected(n, disk),
         activity: () => { },
         serial: (ch, b, at) => midiByte(ch, b, at),
-        scsiActivity: id => { S.hdAct[id] = performance.now(); if (S.hds[id]) S.hds[id].lastIo = performance.now(); },
+        scsiActivity: (id, kind) => {
+          if (id === CD_ID) { S.cdAct = performance.now(); if (kind === 'eject') onCdEjected(); return; }
+          S.hdAct[id] = performance.now(); if (S.hds[id]) S.hds[id].lastIo = performance.now();
+        },
         pram: savePramSoon,
         halted: id => { toast('The CPU halted (double bus fault). Press Restart.'); updateStats(); },
         powerOff: () => { toast('The Mac turned itself off. Restart starts it again.'); updateStats(); }
@@ -126,6 +138,7 @@
     if (S.rom) mac.loadRom(S.rom);
     S.disks.forEach((d, i) => { if (d) mac.insert(i, d); });
     S.hds.forEach((d, i) => { if (d) mac.scsi.attach(i, d); });
+    mac.scsi.attach(CD_ID, S.cd);
     S.mac = mac;
     window.APP.mac = mac;
     return mac;
@@ -141,6 +154,7 @@
   function powerOn() {
     if (!S.rom) return;
     if (!S.mac) createMachine();
+    S.cd.changed = !!S.cd.data;            // a drive just powered on reports its disc once
     S.mac.reset();
     S.bootClock = S.mac.clock;
     S.bootPerf = performance.now();
@@ -156,14 +170,14 @@
 
   // The ROM's size picks the model; each model keeps its own ROM.
   function setRom(bytes, name, remember) {
-    const model = modelOfRom(bytes.length);
+    const model = modelOfRom(bytes);
     if (!model) {
-      if (bytes.length === 0x10000) toast('This is a 64 KB ROM (Mac 128K/512K): load a Mac Plus (128 KB), Mac II (256 KB), Quadra 700 (1 MB) or Quadra 840AV (2 MB) ROM.');
-      else toast('This file is not a Mac Plus (128 KB), Mac II (256 KB), Quadra 700 (1 MB) or Quadra 840AV (2 MB) ROM.');
+      if (bytes.length === 0x10000) toast('This is a 64 KB ROM (Mac 128K/512K): load a Mac Plus (128 KB), Mac II or SE/30 (256 KB), Quadra 700 (1 MB) or Quadra 840AV (2 MB) ROM.');
+      else toast('This file is not a Mac Plus (128 KB), Mac II or SE/30 (256 KB), Quadra 700 (1 MB) or Quadra 840AV (2 MB) ROM.');
       return false;
     }
     const sum = romChecksum(bytes);
-    if (!KNOWN_ROMS[sum]) toast(model === 'ii' ? 'Unknown 256 KB ROM: only the first Mac II ROM (800K drives) is supported.' :
+    if (!KNOWN_ROMS[sum]) toast(model === 'ii' ? 'Unknown 256 KB ROM: only the first Mac II ROM (800K drives) and the SE/30 ROM (97221136) are supported.' :
       model === 'q700' ? 'Unknown 1 MB ROM: only the Quadra 700/900 ROM (checksum 420DBFF3) is supported.' :
       model === 'q840av' ? 'Unknown 2 MB ROM: only the Quadra 660AV/840AV ROM (checksum 5BF10FD1) is supported.' : 'Unknown ROM: it may not work (expected a Macintosh Plus ROM).');
     if (remember) STORE.put('files', MODELS[model].romKey, { name, bytes });
@@ -193,10 +207,11 @@
     const sel = $('ram');
     const M = MODELS[S.model];
     sel.querySelectorAll('option').forEach(o => { o.hidden = !M.rams.includes(o.value); });
-    if (!M.rams.includes(S.ram)) { S.ram = S.model === 'q700' || S.model === 'q840av' ? '8' : '4'; STORE.save('ram', S.ram); }
+    if (!M.rams.includes(S.ram)) { S.ram = S.model === 'q700' || S.model === 'q840av' || S.model === 'se30' ? '8' : '4'; STORE.save('ram', S.ram); }
     sel.value = S.ram;
     document.querySelectorAll('.color-only').forEach(e => { e.hidden = !M.screens; });
-    $('blankBtn').title = 'Insert a new blank ' + (S.model === 'q700' ? '1.44 MB' : '800K') + ' disk';
+    $('blankBtn').title = 'Insert a new blank ' + (M.superDrive ? '1.44 MB' : '800K') + ' disk';
+    $('drive1').style.display = M.oneDrive ? 'none' : '';     // (.unit is display: flex)
     if (M.screens) {
       $('screenSize').querySelectorAll('option').forEach(o => { o.hidden = !M.screens.includes(o.value); });
       if (!M.screens.includes(S.screen)) { S.screen = '640x480'; STORE.save('screen', S.screen); }
@@ -218,6 +233,7 @@
   }
 
   function insertDisk(n, disk) {
+    if (MODELS[S.model].oneDrive) n = 0;
     if (S.disks[n]) ejectDisk(n);
     S.disks[n] = disk;
     disk.savedRev = disk.rev || 0;
@@ -225,8 +241,7 @@
     updateDrives();
   updateHds();
     toast('Inserted "' + disk.name + '" in the ' + (n ? 'external' : 'internal') + ' drive.' +
-      (MODELS[S.model].noFloppy ? ' The floppy drive of the Quadra 840AV is not emulated: the Mac cannot see this disk.' :
-        disk.hd && S.model !== 'q700' ? ' 1.44 MB disks need the SuperDrive of the Quadra 700: this Mac cannot read it.' : ''));
+      (disk.hd && !MODELS[S.model].superDrive ? ' 1.44 MB disks need a SuperDrive (SE/30, Quadra 700, Quadra 840AV): this Mac cannot read it.' : ''));
   }
 
   function ejectDisk(n) {
@@ -243,7 +258,7 @@
     updateDrives();
   }
 
-  function freeDrive() { return !S.disks[0] ? 0 : !S.disks[1] ? 1 : 0; }
+  function freeDrive() { return !S.disks[0] || MODELS[S.model].oneDrive ? 0 : !S.disks[1] ? 1 : 0; }
 
   async function openDisk(bytes, name, drive, handle) {
     const disk = FLOPPY.parse(bytes, name);
@@ -253,6 +268,8 @@
       return;
     }
     if (ARCHIVE.kindOf(bytes)) return openArchive(bytes, name, drive);
+    const cd = SCSI.cdImage(bytes, name);
+    if (cd) { insertCd(cd, name); return; }
     if (await openHd(bytes, name, undefined, handle)) return;
     toast('"' + name + '" is not a 400K/800K/1.44 MB disk image (DiskCopy 4.2 or raw) or a StuffIt, ZIP, BinHex or MacBinary archive.');
   }
@@ -271,7 +288,7 @@
     const { disks, hd, skipped } = ARCHIVE.toDisks(files, name, { driver });
     disks.forEach((d, i) => {
       if (i === 0) insertDisk(drive === undefined ? freeDrive() : drive, d);
-      else if (i === 1 && !S.disks[0] !== !S.disks[1]) insertDisk(freeDrive(), d);
+      else if (i === 1 && !MODELS[S.model].oneDrive && !S.disks[0] !== !S.disks[1]) insertDisk(freeDrive(), d);
       keepDisk(d);
     });
     const parts = [];
@@ -435,6 +452,40 @@
 
   const freeHdSlot = () => (!S.hds[0] ? 0 : !S.hds[1] ? 1 : 0);
 
+  /* ---------- CD-ROM (SCSI ID 3) ---------- */
+  // The disc stays in the browser (IndexedDB files/cdrom) until it is ejected; a disc put in
+  // while the Mac runs is seen by the Apple CD-ROM extension, which checks the drive.
+  const CD_ID = 3;
+  function updateCd() {
+    $('cdname').textContent = S.cd.data ? S.cd.name + ' · ' + (S.cd.data.length / 1048576).toFixed(0) + ' MB' : 'No disc';
+    $('cdname').title = S.cd.data ? S.cd.name : '';
+    $('cdEject').disabled = !S.cd.data;
+  }
+  function insertCd(data, name, quiet) {
+    Object.assign(S.cd, { data, name, changed: true });
+    updateCd();
+    if (!quiet) {
+      STORE.put('files', 'cdrom', { name, bytes: data, time: Date.now() });
+      toast('"' + name + '" is in the CD-ROM drive (SCSI ID 3). The Mac needs the Apple CD-ROM extension to see it' +
+        (S.model === 'plus' ? ' (System 6.0.x or 7 on the Mac Plus).' : '.'));
+    }
+  }
+  function ejectCd() {
+    if (!S.cd.data) return;
+    const name = S.cd.name;
+    Object.assign(S.cd, { data: null, name: '', changed: false });
+    STORE.del('files', 'cdrom');
+    updateCd();
+    toast('"' + name + '" taken out of the CD-ROM drive' + (S.running ? ' (better to eject it from the Mac first: drag it to the Trash).' : '.'));
+  }
+  function onCdEjected() {                // the Mac ejected the disc (the drive has emptied itself)
+    const name = S.cd.name;
+    S.cd.name = '';
+    STORE.del('files', 'cdrom');
+    updateCd();
+    toast('"' + name + '" ejected.');
+  }
+
   // A hard disk image: partitioned with a driver as it is; a bare HFS volume gets a partition
   // map and the driver of a partitioned image seen before (kept in the browser).
   // With a file handle the disk is written back to that file (only the volume part of a bare
@@ -569,6 +620,7 @@
       if (i === 0) $('led0').classList.toggle('on', on);
       $('hled' + i).classList.toggle('on', performance.now() - S.hdAct[i] < 150);
     }
+    $('hled3').classList.toggle('on', performance.now() - S.cdAct < 150);
   }
 
   // Two clocks drive the loop: animation frames while the page is visible, and a worker's
@@ -684,6 +736,15 @@
     const b = await readFile(f);
     if (!(await openHd(b, f.name, hdTarget))) toast('"' + f.name + '" is not a hard disk image (Apple partition map, or an HFS/MFS volume).');
   };
+  $('cdInsert').onclick = () => $('cdFile').click();
+  $('cdFile').onchange = async e => {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    const b = await readFile(f), cd = SCSI.cdImage(b, f.name);
+    if (cd) insertCd(cd, f.name);
+    else toast('"' + f.name + '" is not a CD-ROM image (an ISO 9660 or HFS disc of 2048-byte sectors, or a raw .bin).');
+  };
+  $('cdEject').onclick = ejectCd;
   document.querySelectorAll('[data-hdetach]').forEach(b => b.onclick = () => detachHd(+b.dataset.hdetach));
   document.querySelectorAll('[data-hsave]').forEach(b => b.onclick = () => { const d = S.hds[+b.dataset.hsave]; if (d) download(d.data, d.name); });
   document.querySelectorAll('[data-eject]').forEach(b => b.onclick = () => ejectDisk(+b.dataset.eject));
@@ -696,7 +757,7 @@
     const names = new Set(((await STORE.all('disks')) || []).map(e => e.name));
     let name;
     do name = 'Blank disk ' + (++blankCount) + '.dsk'; while (names.has(name));
-    insertDisk(freeDrive(), FLOPPY.blank(name, S.model === 'q700'));   // the Quadra's SuperDrive: 1.44 MB
+    insertDisk(freeDrive(), FLOPPY.blank(name, !!MODELS[S.model].superDrive));   // a SuperDrive: 1.44 MB
   };
   $('resetBtn').onclick = () => { SOUND.unlock(); powerOn(); canvas.focus(); };
 
@@ -769,6 +830,8 @@
     loadRom: (bytes, name) => setRom(bytes, name || 'ROM', false),
     insert: (n, bytes, name) => openDisk(bytes, name || 'Disk', n),
     attachHd: (n, bytes, name) => openHd(bytes, name || 'Hard disk', n),
+    insertCd: (bytes, name) => { const cd = SCSI.cdImage(bytes, name || 'disc.iso'); if (cd) insertCd(cd, name || 'disc.iso'); return !!cd; },
+    ejectCd,
     eject: ejectDisk, powerOn, draw,
     mouse: (x, y, down) => S.mac && S.mac.mouse(x, y, down),
     key: (code, down) => S.mac && S.mac.key(code, down),
@@ -780,6 +843,7 @@
   { const [w, h] = MODELS[S.model].screens ? S.screen.split('x').map(Number) : [512, 342]; setScreenSize(w, h); }
   updateModel();
   updateDrives();
+  updateCd();
   renderLibrary();
   draw();
   requestAnimationFrame(loop);
@@ -794,6 +858,8 @@
         attachHd(i, { name: h.name, data, file }, true);
       }
     }
+    const c = await STORE.get('files', 'cdrom');
+    if (c && c.bytes && !S.cd.data) insertCd(new Uint8Array(c.bytes), c.name, true);
     let r = await STORE.get('files', MODELS[S.model].romKey);
     for (const k in MODELS) if (!r || !r.bytes) r = await STORE.get('files', MODELS[k].romKey);
     if (r && r.bytes && !S.rom) setRom(new Uint8Array(r.bytes), r.name, false);

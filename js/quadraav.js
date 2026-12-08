@@ -6,8 +6,9 @@
 // DSP3210 (wasm/dsp3210.c, only with the WebAssembly core), where Mac OS runs the Sound
 // Manager's mixing: it sees the RAM at 0 and the I/O at $F0000000 = $50800000, the PSC holds
 // it in reset (DSPOVERRUN bit 0), sends it the sound frame interrupt on IR1 (acknowledged
-// by IACK1) and takes its doorbell (BIO0 toggled) on level 5. Not emulated: MACE Ethernet,
-// the NewAge floppy controller, NuBus slots, video in.
+// by IACK1) and takes its doorbell (BIO0 toggled) on level 5. The NewAge floppy controller
+// (js/newage.js, one SuperDrive) on PSC DMA channel 3, its interrupt on pseudo-VIA 2 bit 5.
+// Not emulated: MACE Ethernet, NuBus slots, video in.
 // Memory map:
 //   $00000000 RAM (the ROM shows at 0 until code reads it at $40000000)
 //   $40000000 ROM (2 MB, repeated up to $4FFFFFFF)
@@ -15,7 +16,7 @@
 //   $50F00000 VIA 1                   $50F02000 pseudo-VIA 2
 //   $50F04000 SCC                     $50F08000 Ethernet address PROM
 //   $50F18000 SCSI (registers every 16 bytes)   $50F1C000 MACE Ethernet (absent: reads 0)
-//   $50F2A101 floppy controller       $50F2E000 pixel clock (ignored)
+//   $50F2A101 floppy: status/rate     $50F2A141 floppy: data      $50F2E000 pixel clock (ignored)
 //   $50F30400 YMCA registers (CPU ID)  $50F30800 Sebastian DAC
 //   $50F31000 PSC registers: interrupts ($130-$167), sound ($200-$21F), DMA ($C00, $2000)
 //   $5FFF0000 PSC ID ($A55A2830)
@@ -31,9 +32,9 @@ const QUADRAAV = (() => {
   const CPU_ID = 0xf;                  // YMCA CPU ID: Quadra 840AV ($B: Centris/Quadra 660AV)
 
   // PSC DMA channels and bits (MAME's psc.cpp).
-  const DMA_SCSI = 0, NCHAN = 7;
+  const DMA_SCSI = 0, DMA_FDC = 3, NCHAN = 7;
   const CMD_IE = 0x1000, CMD_ENABLED = 0x0800, CMD_TERMCNT = 0x0400, CMD_DIR = 0x0200, CMD_IF = 0x0100;
-  const CTRL_FROZEN = 0x4000, CTRL_CIE = 0x1000, CTRL_SWRESET = 0x0800, CTRL_PAUSE = 0x0400, CTRL_CIRQ = 0x0100;
+  const CTRL_FROZEN = 0x4000, CTRL_BERR = 0x2000, CTRL_CIE = 0x1000, CTRL_SWRESET = 0x0800, CTRL_PAUSE = 0x0400, CTRL_FLUSH = 0x0200, CTRL_CIRQ = 0x0100;
   const SNDCOM_FRMIE = 0x40, SNDCOM_INEN = 0x80, SNDCOM_OUTEN = 0x100;
   const SINGER_MUTE = 0x400000;
   const DSP_RATE = 66666667 / CLOCK;   // DSP3210 clocks (CKI, 4 per instruction) per time base tick
@@ -100,6 +101,13 @@ const QUADRAAV = (() => {
       tx: (ch, b, at) => hooks.serial && hooks.serial(ch, b, at),
       schedule: () => schedule()
     });
+    const fdc = NEWAGE.create({
+      now: () => clk, clock: CLOCK,
+      irq(on) { ifr2 = on ? ifr2 | 0x20 : ifr2 & ~0x20; via2Update(); },
+      drq() { fdcDma(); },
+      schedule: () => schedule(),
+      ejected: (n, disk) => hooks.ejected && hooks.ejected(n, disk)
+    });
     const video = CIVIC.create({
       monitor: opts.screen,
       irq(on) { slotIrqs = on ? slotIrqs & ~0x40 : slotIrqs | 0x40; via2Update(); },
@@ -159,6 +167,32 @@ const QUADRAAV = (() => {
         if (!dmaCnt[s]) { dmaCmd[s] = (dmaCmd[s] & ~CMD_ENABLED) | CMD_IF; dmaIrqs(); }
       }
       return moved;
+    }
+
+    // Floppy DMA (channel 3), as MAME's psc.cpp: while the set is enabled and the channel
+    // not paused, move bytes while the NewAge asks; a set whose count runs out (also one
+    // enabled with a count of 0) completes and the channel moves to the other set.
+    let fdcBusy = false;
+    function fdcComplete() {
+      const s = DMA_FDC * 2 + (dmaCtrl[DMA_FDC] & 1);
+      dmaCmd[s] = (dmaCmd[s] & ~CMD_ENABLED) | CMD_IF;
+      dmaCtrl[DMA_FDC] ^= 1;
+      dmaIrqs();
+    }
+    function fdcDma() {
+      if (fdcBusy) return;
+      fdcBusy = true;
+      for (;;) {
+        const s = DMA_FDC * 2 + (dmaCtrl[DMA_FDC] & 1);
+        if ((dmaCtrl[DMA_FDC] & (CTRL_PAUSE | CTRL_FROZEN | CTRL_BERR)) || !(dmaCmd[s] & CMD_ENABLED)) break;
+        if (!dmaCnt[s]) { fdcComplete(); continue; }
+        if (!fdc.drq()) break;
+        if (dmaCmd[s] & CMD_DIR) bus.w8(dmaAddr[s], fdc.dmaRead());      // from the disk to memory
+        else fdc.dmaWrite(bus.r8(dmaAddr[s]));
+        dmaAddr[s] = (dmaAddr[s] + 1) >>> 0; dmaCnt[s]--;
+        if (!dmaCnt[s]) fdcComplete();
+      }
+      fdcBusy = false;
     }
 
     /* ---- DSP3210 ---- */
@@ -281,17 +315,19 @@ const QUADRAAV = (() => {
       if (o >= 0x1000 && o < 0x10e0) {
         const i = o - 0x1000, c = i >> 5, s = c * 2 + ((i >> 4) & 1);
         switch ((i >> 2) & 3) {
-          case 0: dmaAddr[s] = ((dmaAddr[s] & ~mask) | (v & mask)) >>> 0; break;
-          case 1: dmaCnt[s] = ((dmaCnt[s] & ~mask) | (v & mask)) >>> 0; break;
+          case 0: dmaAddr[s] = ((dmaAddr[s] & ~mask) | (v & mask)) >>> 0; if (c === DMA_FDC) dmaAddr[s] &= ~3; break;
+          case 1: dmaCnt[s] = ((dmaCnt[s] & ~mask) | (v & mask)) >>> 0; if (c === DMA_FDC) dmaCnt[s] &= 0x1ffff; break;
           case 2:
             if (mask & 0xffff0000) {
-              const b = v >>> 16, w = b & (CMD_IE | CMD_DIR | CMD_ENABLED | CMD_IF);
+              // (the floppy channel: setting may only enable, clearing may only clear IF)
+              const b = v >>> 16, w = b & (CMD_IE | CMD_DIR | (c !== DMA_FDC ? CMD_ENABLED | CMD_IF : (b & 0x8000) ? CMD_ENABLED : CMD_IF));
               dmaCmd[s] = (b & 0x8000) ? dmaCmd[s] | w : dmaCmd[s] & ~w;
             }
             break;
         }
         dmaIrqs();
         if (c === DMA_SCSI) scsiDma();
+        if (c === DMA_FDC) fdcDma();
         return;
       }
       if (o >= 0x130 && o <= 0x167) {
@@ -332,16 +368,20 @@ const QUADRAAV = (() => {
       if (d & 0x8000) {
         dmaCtrl[c] |= d & (CTRL_CIE | CTRL_PAUSE);
         if (d & CTRL_SWRESET) {
+          // (the floppy channel keeps its programming, ENABLE too, and loses the IFs)
           dmaCtrl[c] = (dmaCtrl[c] & CTRL_CIE) | CTRL_FROZEN | CTRL_PAUSE;
-          for (let s = 0; s < 2; s++) dmaCmd[c * 2 + s] &= ~CMD_ENABLED;
+          for (let s = 0; s < 2; s++) dmaCmd[c * 2 + s] &= ~(c === DMA_FDC ? CMD_IF : CMD_ENABLED);
         }
         if (d & CTRL_PAUSE) dmaCtrl[c] |= CTRL_FROZEN;
+        // a flush of a floppy read: an unpaused one ends the set (no FIFO to drain here)
+        if ((d & CTRL_FLUSH) && c === DMA_FDC && (dmaCmd[c * 2 + (dmaCtrl[c] & 1)] & CMD_DIR) && !(dmaCtrl[c] & CTRL_PAUSE)) fdcComplete();
       } else {
-        dmaCtrl[c] &= ~(d & (CTRL_CIE | CTRL_PAUSE | 0x2000));
+        dmaCtrl[c] &= ~(d & (CTRL_CIE | CTRL_PAUSE | (c === DMA_FDC ? 0 : CTRL_BERR)));
         if (d & CTRL_PAUSE) dmaCtrl[c] &= ~CTRL_FROZEN;
       }
       dmaIrqs();
       if (c === DMA_SCSI) scsiDma();
+      if (c === DMA_FDC) fdcDma();
     }
 
     // Pseudo-VIA 2: only the interrupt registers and port A (slot interrupts) are real.
@@ -394,7 +434,7 @@ const QUADRAAV = (() => {
       if (o >= 0xf04000 && o < 0xf06000) return scc.read(o);
       if (o >= 0xf08000 && o < 0xf08080) return rev(enet[(o >> 4) & 7]);
       if (o >= 0xf18000 && o < 0xf18100) return scsi.read((o >> 4) & 15);
-      if (o === 0xf2a101) return 0x80;                         // floppy controller: ready, idle
+      if ((o & ~0x40) === 0xf2a101) return fdc.read(o & 0x40 ? 5 : 4);     // floppy: status, data
       if (o >= 0xf31c00 && o < 0xf31c70) { const v = dmaCtrl[(o - 0xf31c00) >> 4] | 0x8000; return (o & 1) ? v & 0xff : v >> 8; }
       if (isLong(o)) { const v = long32(o & ~3); return (v >>> ((3 - (o & 3)) * 8)) & 0xff; }
       return 0;
@@ -415,11 +455,13 @@ const QUADRAAV = (() => {
       if (o >= 0xf04000 && o < 0xf06000) { scc.write(o, v); return; }
       if (o >= 0xf18000 && o < 0xf18100) { scsi.write((o >> 4) & 15, v); scsiDma(); schedule(); return; }
       if (o >= 0xf31c00 && o < 0xf31c70) { dmaCtrlWrite((o - 0xf31c00) >> 4, (o & 1) ? v : v << 8); return; }
+      if ((o & ~0x40) === 0xf2a101) { fdc.write(o & 0x40 ? 5 : 4, v); return; }
       if (isLong(o)) { const sh = (3 - (o & 3)) * 8; longW32(o & ~3, (v << sh) >>> 0, (0xff << sh) >>> 0); }
     }
     function ioW16(o, v) {
       if (o >= 0x100000 && o < 0x300000) { const a = o - 0x100000; video.vramWrite(a, v >> 8); video.vramWrite(a + 1, v & 0xff); return; }
       if (o >= 0xf31c00 && o < 0xf31c70) { dmaCtrlWrite((o - 0xf31c00) >> 4, v); return; }
+      if ((o & ~0x40) === 0xf2a100) { fdc.write(o & 0x40 ? 5 : 4, v & 0xff); return; }   // the low byte lane
       if (isLong(o)) { const sh = (o & 2) ? 0 : 16; longW32(o & ~3, (v << sh) >>> 0, (0xffff << sh) >>> 0); return; }
       ioW8(o, v >> 8);
     }
@@ -486,7 +528,7 @@ const QUADRAAV = (() => {
 
     /* ---- scheduler ---- */
     function schedule() {
-      nextEvt = Math.min(tickAt, secAt, sliceEnd, sndAt, frameAt, scsi.nextEvent(), via1.nextEvent(), cuda.nextEvent(), scc.nextEvent());
+      nextEvt = Math.min(tickAt, secAt, sliceEnd, sndAt, frameAt, scsi.nextEvent(), via1.nextEvent(), cuda.nextEvent(), scc.nextEvent(), fdc.nextEvent());
     }
     let sndOut = new Float32Array(SAMPLES), sndN = 0;
     function events() {
@@ -510,6 +552,7 @@ const QUADRAAV = (() => {
       if (clk >= tickAt) { tickAt += FRAME; tick(); }
       if (clk >= secAt) { secAt += CLOCK; rtc.follow(ram); cuda.second(); }
       scsi.advance(clk);
+      fdc.advance(clk);
       cuda.run(clk);
       if (clk >= sliceEnd) cpu.stop();
       schedule();
@@ -540,12 +583,13 @@ const QUADRAAV = (() => {
       slotIrqs = 0xff; ifr2 = ier2 = 0; via2Irq = false; scsiIrq = false;
       l3if = l3ier = l4if = l4ier = l5if = l5ier = l6if = l6ier = 0;
       dmaCtrl.fill(0); dmaAddr.fill(0); dmaCnt.fill(0); dmaCmd.fill(0); dmaIrqStat = 0;
+      dmaCtrl[DMA_FDC] = CTRL_PAUSE | CTRL_FROZEN;
       sndCom = 0; singerCtl = SINGER_MUTE; sndSize = 240; dspOverrun = 0;
       if (dsp) { dspHeld = true; dsp.ir(1, false); }
       dspBio = 0; frameIrq = false; dspIack1 = false;
       played.fill(0); playedFrame = -1;
       armFrame();
-      via1.reset(clk); scc.reset(); scsi.reset(); cuda.reset(); video.reset();
+      via1.reset(clk); scc.reset(); scsi.reset(); cuda.reset(); video.reset(); fdc.reset();
       overlay = true; fastRam();
       if (cpu.fpu) cpu.fpu.reset();
       cpu.reset();
@@ -577,9 +621,9 @@ const QUADRAAV = (() => {
       key(code, down) { cuda.key(code, down); },
       keyMap: ADB.MAP,
       interrupt(on) { nmi = on; cpu.irqChanged(); },
-      insert() { return false; },
-      eject() { return null; },
-      drives: [],
+      insert(n, disk) { return fdc.insert(n, disk); },
+      eject(n) { return fdc.eject(n); },
+      drives: fdc.drives,
       scsi,
       flushDisks() { },
       syncClock() { rtc.sync(); },

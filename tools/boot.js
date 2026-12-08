@@ -4,7 +4,7 @@
 // The optional script runs after loading: it gets `mac` and `at(seconds, fn)` to schedule input.
 const fs = require('fs'), path = require('path'), vm = require('vm'), zlib = require('zlib');
 const dir = path.resolve(__dirname, '../js');
-for (const f of ['vendor/sae-cpu.js', 'cpu-glue.js', 'cpu-wasm-bin.js', 'cpu-wasm.js', 'floppy.js', 'iwm.js', 'via.js', 'rtc.js', 'keyboard.js', 'adb.js', 'cuda.js', 'scsi.js', 'esp.js', 'scc.js', 'asc.js', 'video-card.js', 'dafb.js', 'civic.js', 'fpu.js', 'mac.js', 'macii.js', 'quadra.js', 'quadraav.js'].filter(f => fs.existsSync(path.join(dir, f))))
+for (const f of ['vendor/sae-cpu.js', 'cpu-glue.js', 'cpu-wasm-bin.js', 'cpu-wasm.js', 'floppy.js', 'iwm.js', 'via.js', 'rtc.js', 'keyboard.js', 'adb.js', 'cuda.js', 'scsi.js', 'esp.js', 'scc.js', 'asc.js', 'video-card.js', 'dafb.js', 'civic.js', 'newage.js', 'fpu.js', 'mac.js', 'macii.js', 'quadra.js', 'quadraav.js'].filter(f => fs.existsSync(path.join(dir, f))))
   vm.runInThisContext(fs.readFileSync(path.join(dir, f), 'utf8'), { filename: f });
 
 
@@ -14,7 +14,9 @@ if (!romPath) { console.log('usage: node tools/boot.js <rom> [disk] [seconds] [o
 const soundFrames = [];
 const romBytes = new Uint8Array(fs.readFileSync(romPath));
 const Machine = romBytes.length >= 0x200000 ? QUADRAAV : romBytes.length >= 0x100000 ? QUADRA : romBytes.length >= 0x40000 ? MACII : MAC;   // 2 MB: Quadra 840AV, 1 MB: Quadra 700, 256 KB: Mac II
-const mac = Machine.create({ core: process.env.CORE, ramSize: (parseInt(process.env.RAM_MB || (Machine === QUADRA || Machine === QUADRAAV ? '8' : '4')) * 1048576), screen: process.env.SCREEN,
+// ROM 97221136 (II FDHD, IIx, IIcx, SE/30): the SE/30.
+const se30 = romBytes.length === 0x40000 && ((romBytes[0] << 24 | romBytes[1] << 16 | romBytes[2] << 8 | romBytes[3]) >>> 0) === 0x97221136;
+const mac = Machine.create({ core: process.env.CORE, model: se30 ? 'se30' : undefined, ramSize: (parseInt(process.env.RAM_MB || (Machine === QUADRA || Machine === QUADRAAV ? '8' : '4')) * 1048576), screen: process.env.SCREEN,
   hooks: {
     ejected: (n, d) => { global.ej = d; console.log('[eject] drive', n, d && d.name); },
     halted: id => console.log('[halt]', id),

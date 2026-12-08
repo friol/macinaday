@@ -1,7 +1,7 @@
 // The 68k CPU as WebAssembly: Musashi (wasm/musashi, MIT) with a page map, bus errors, the
-// 68040's MMU and the other additions in wasm/cpu.c, built by tools/build-wasm.js into
-// js/cpu-wasm-bin.js. 68000 (Mac Plus), 68020 (Mac II), 68040 (Quadras). Same face as CPUGLUE
-// for the machines, plus:
+// 68030's and 68040's MMUs and the other additions in wasm/cpu.c, built by tools/build-wasm.js
+// into js/cpu-wasm-bin.js. 68000 (Mac Plus), 68020 (Mac II), 68030 (SE/30), 68040 (Quadras).
+// Same face as CPUGLUE for the machines, plus:
 //   available()        false if WebAssembly is missing or the module does not load (then: SAE)
 //   newMachine()       there is one core, so one machine: frees the arrays of the previous one
 //                      (call it before the first alloc of a new machine)
@@ -12,7 +12,7 @@
 //                      the bus); opts.mode24: the map of 24-bit addresses (see mode24)
 //   mode24(on)         addresses go through the 24-bit map, top byte ignored (68000; the Mac
 //                      II's address map unit in 24-bit mode), or the 32-bit one
-//   rd8/16/32, wr8/16/32   memory as the program sees it (through the 68040's MMU)
+//   rd8/16/32, wr8/16/32   memory as the program sees it (through the 68030/68040 MMU)
 //   dsp                the AT&T DSP3210 of the Quadra AVs (wasm/dsp3210.c): init(ram, hooks)
 //                      with the RAM array (DRAM at 0) and { read(a, size), write(a, v, size)
 //                      for the host I/O, bio(v), iack(pin, state) }; reset(), ir(pin, on),

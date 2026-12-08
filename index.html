@@ -23,7 +23,7 @@
 
       <div class="card about">
         <h2>About</h2>
-        <p class="info">68000/68020/68040 CPU core: <a href="https://github.com/kstenerud/Musashi" target="_blank" rel="noopener">Musashi</a> by Karl Stenerud (MIT) compiled to WebAssembly; where WebAssembly is missing, <a href="https://github.com/naTmeg/ScriptedAmigaEmulator" target="_blank" rel="noopener">SAE, the Scripted Amiga Emulator</a> by Rupert Hausberger (<a href="js/vendor/gpl.htm" target="_blank">GPL 2</a>). Floppy format after MAME; Quadra 700 hardware (DAFB video, 53C96 SCSI, Enhanced ASC) and Quadra 840AV hardware (PSC, CIVIC video) after MAME's documentation and drivers; its AT&T DSP3210 after MAME's DSP3210 core by R. Belmont (BSD-3); Cuda handshake after QEMU; StuffIt decompressors after <a href="https://github.com/MacPaw/XADMaster" target="_blank" rel="noopener">XADMaster</a> (LGPL 2.1). No ROM or system software is included.</p>
+        <p class="info">68000/68020/68030/68040 CPU core: <a href="https://github.com/kstenerud/Musashi" target="_blank" rel="noopener">Musashi</a> by Karl Stenerud (MIT) compiled to WebAssembly; where WebAssembly is missing, <a href="https://github.com/naTmeg/ScriptedAmigaEmulator" target="_blank" rel="noopener">SAE, the Scripted Amiga Emulator</a> by Rupert Hausberger (<a href="js/vendor/gpl.htm" target="_blank">GPL 2</a>). Floppy format after MAME; SE/30 after MAME's Mac II family driver (its built-in video gets its own declaration ROM and driver); Quadra 700 hardware (DAFB video, 53C96 SCSI, Enhanced ASC) and Quadra 840AV hardware (PSC, CIVIC video, NewAge floppy controller) and the Apple SCSI CD-ROM drive after MAME's documentation and drivers; its AT&T DSP3210 after MAME's DSP3210 core by R. Belmont (BSD-3); Cuda handshake after QEMU; StuffIt decompressors after <a href="https://github.com/MacPaw/XADMaster" target="_blank" rel="noopener">XADMaster</a> (LGPL 2.1). No ROM or system software is included.</p>
       </div>
     </aside>
 
@@ -33,7 +33,7 @@
           <canvas id="screen" width="512" height="342" tabindex="0" aria-label="Mac screen: click to use the mouse and keyboard"></canvas>
           <div class="screen-msg" id="msg">
             <p class="big">No ROM loaded</p>
-            <p>Load a Macintosh Plus ROM (128 KB) or the Macintosh II ROM (256 KB), then insert a startup disk.</p>
+            <p>Load a Macintosh Plus ROM (128 KB), a Macintosh II or SE/30 ROM (256 KB), or a Quadra 700 or 840AV ROM, then insert a startup disk.</p>
             <p>You can also drop the files here.</p>
             <button class="btn primary" id="msgRom">Load ROM…</button>
           </div>
@@ -56,10 +56,11 @@
         </div>
         <p class="info" id="romInfo">No ROM</p>
         <div class="grid">
-          <label for="model" title="The machine follows the ROM you load: 128 KB for the Mac Plus, 256 KB for the Mac II, 1 MB for the Quadra 700, 2 MB for the Quadra 840AV">Model</label>
+          <label for="model" title="The machine follows the ROM you load: 128 KB for the Mac Plus, 256 KB for the Mac II (or the SE/30, ROM 97221136), 1 MB for the Quadra 700, 2 MB for the Quadra 840AV">Model</label>
           <select id="model">
             <option value="plus">Mac Plus</option>
             <option value="ii">Mac II (color)</option>
+            <option value="se30">SE/30 (68030)</option>
             <option value="q700">Quadra 700 (68040)</option>
             <option value="q840av">Quadra 840AV (68040)</option>
           </select>
@@ -125,7 +126,7 @@
         </div>
       </div>
 
-      <div class="card drives" title="Partitioned images with a driver (e.g. made with Apple HD SC Setup), or bare HFS volumes. Kept in this browser with their changes. The Mac looks for hard disks when it starts: restart after attaching.">
+      <div class="card drives" title="Partitioned images with a driver (e.g. made with Apple HD SC Setup), or bare HFS volumes. Kept in this browser with their changes. The Mac looks for hard disks when it starts: restart after attaching. The CD-ROM drive (ID 3) takes CD images (.iso, .toast, .cdr, .bin) at any time; the Mac needs its Apple CD-ROM extension (and ISO 9660 File Access for ISO discs).">
         <h2>Hard disks (SCSI)</h2>
         <div class="unit">
           <i class="led" id="hled0"></i><b>ID 0</b><span class="dname" id="hname0">None</span>
@@ -139,6 +140,11 @@
           <button class="btn small icon" data-hdetach="1" title="Detach" disabled>✕</button>
           <button class="btn small icon" data-hsave="1" title="Save the disk image" disabled>⤓</button>
         </div>
+        <div class="unit">
+          <i class="led" id="hled3"></i><b>CD</b><span class="dname" id="cdname">No disc</span>
+          <button class="btn small" id="cdInsert" title="Insert a CD-ROM image (.iso, .toast, .cdr, .bin) in the CD-ROM drive on SCSI ID 3">Insert</button>
+          <button class="btn small icon" id="cdEject" title="Eject the disc" disabled>⏏</button>
+        </div>
       </div>
     </aside>
   </main>
@@ -148,6 +154,7 @@
 
   <input type="file" id="romFile" hidden>
   <input type="file" id="hdFile" accept=".img,.hda,.hfv,.dsk,.image,.toast,*/*" hidden>
+  <input type="file" id="cdFile" accept=".iso,.toast,.cdr,.cdrom,.bin,.img,*/*" hidden>
   <input type="file" id="diskFile" accept=".dsk,.image,.img,.dc42,.diskcopy,.sit,.zip,.hqx,.bin,*/*" hidden>
 
   <script src="js/vendor/sae-cpu.js"></script>
@@ -168,6 +175,7 @@
   <script src="js/video-card.js"></script>
   <script src="js/dafb.js"></script>
   <script src="js/civic.js"></script>
+  <script src="js/newage.js"></script>
   <script src="js/fpu.js"></script>
   <script src="js/mac.js"></script>
   <script src="js/macii.js"></script>

@@ -20,9 +20,9 @@
 'use strict';
 
 const VIDEOCARD = (() => {
-  const SIZES = { '640x480': [640, 480], '800x600': [800, 600], '832x624': [832, 624], '1024x768': [1024, 768], '1152x870': [1152, 870] };
+  const SIZES = { '512x342': [512, 342], '640x480': [640, 480], '800x600': [800, 600], '832x624': [832, 624], '1024x768': [1024, 768], '1152x870': [1152, 870] };
   const VRAM = 0x500000, REGS = 0xf0000, LOW = 0xf0000, HIGH_BASE = 0x100000;
-  const MODES = [1, 2, 4, 8, 16, 32];                     // sResource ids 128..133
+  const ALL_MODES = [1, 2, 4, 8, 16, 32];                 // sResource ids 128..133
   const rowBytes = (w, d) => w * d / 8;
   const modeBase = (w, h, d) => rowBytes(w, d) * h <= LOW ? 0 : HIGH_BASE;
 
@@ -77,7 +77,7 @@ const VIDEOCARD = (() => {
   }
 
   /* ---------- the declaration ROM ---------- */
-  function declRom(slot, W, H) {
+  function declRom(slot, W, H, MODES) {
     const out = [], labels = {}, fix = [];
     const L = n => { labels[n] = out.length; };
     const ent = (id, target) => { fix.push({ at: out.length, target }); out.push(id, 0, 0, 0); };
@@ -141,15 +141,16 @@ const VIDEOCARD = (() => {
   }
 
   function create(hooks) {
-    // hooks: slot, size ('640x480'...), r8(a), w8(a, v) (CPU memory), irq(on), mode32()
-    const slot = hooks.slot;
+    // hooks: slot, size ('640x480'...), depths (default all: [1, 2, 4, 8, 16, 32]; the SE/30's
+    // built-in screen: [1]), r8(a), w8(a, v) (CPU memory), irq(on), mode32()
+    const slot = hooks.slot, MODES = hooks.depths || ALL_MODES;
     const [W, H] = SIZES[hooks.size] || SIZES['640x480'];
     const vram = new Uint8Array(VRAM);
     // Dirty tracking for render: one flag per KB of video RAM written since the last frame,
     // or everything (mode, color table, gray page).
     const CHUNK = 10, dirty = new Uint8Array(VRAM >> CHUNK);
     let allDirty = true;
-    const rom = declRom(slot, W, H);
+    const rom = declRom(slot, W, H, MODES);
     const romStart = 0x100000 - rom.length;
     let depth = 1, mode = 128, vblOn = false, pending = false;
     // The frame's address for the driver: 24-bit while the Mac runs in 24-bit mode and the
@@ -252,7 +253,7 @@ const VIDEOCARD = (() => {
     // it again when it sets up the screens.
     let hidden = 0;
     function hideDirectMode() {
-      const m = hooks.pramMode && hooks.pramMode();
+      const m = hooks.pramMode && MODES.includes(16) && hooks.pramMode();
       if (m >= 128 + MODES.indexOf(16) && m < 128 + MODES.length) { hidden = m; hooks.pramMode(128 + MODES.indexOf(8)); }
     }
     function restoreMode() {

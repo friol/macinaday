@@ -9,6 +9,13 @@
 //   $F00000 VIA 1   $F02000 VIA 2   $F04000 SCC   $F06000 SCSI pseudo-DMA   $F10000 SCSI
 //   $F12000 SCSI pseudo-DMA   $F14000 ASC   $F16000 IWM   (the I/O repeats every 128 KB)
 // Interrupts: VIA 1 = 1, VIA 2 (slots, ASC, SCSI) = 2, SCC = 4, interrupt switch = 7.
+// Macintosh SE/30 (opts.model = 'se30', ROM 97221136, the one of the II FDHD, IIx and IIcx):
+// the same machine with a 68030 at 15.67 MHz (no address map unit: the ROM makes 24-bit mode
+// with the 68030's MMU, so it needs the WebAssembly core), SWIM and SuperDrives (1.44 MB),
+// no NuBus slots and the built-in 512 x 342 screen, which the ROM finds as a card in slot E
+// (here a VIDEOCARD with only 1 bit per pixel and its own declaration ROM: Apple's is not
+// needed). RAM sizes and banks as the GLUE decides them from VIA 2 PA7-6 (see ramOff).
+// VIA 1 PA = $C1 (PA6: IIcx/SE/30), VIA 2 PB = $87, as MAME's macii.cpp.
 'use strict';
 
 const MACII = (() => {
@@ -16,24 +23,45 @@ const MACII = (() => {
   const LINE = 704;                    // one sound sample: 22.25 kHz
   const FRAME = LINE * 370;            // 60.15 Hz: VIA 1 CA1 tick and the video card's VBL
   const SAMPLES = 370;
-  const SLOT = 9;
+  const SLOT_II = 9;
 
   function create(opts) {
     opts = opts || {};
     const hooks = opts.hooks || {};
+    const se30 = opts.model === 'se30';
+    const SLOT = se30 ? 0xe : SLOT_II;
     const ramSize = opts.ramSize || 4 * 1024 * 1024;
     // The CPU: the WebAssembly core (js/cpu-wasm.js) when there is one, else SAE (opts.core =
     // 'sae' forces it). RAM and ROM come from the CPU when it reaches them directly.
     const cpu = opts.core !== 'sae' && typeof CPUWASM !== 'undefined' && CPUWASM.available() ? CPUWASM : CPUGLUE;
+    if (se30 && !cpu.wasm) throw new Error('The SE/30 needs WebAssembly (its 68030 MMU is in the WebAssembly core).');
     if (cpu.newMachine) cpu.newMachine();
     const alloc = n => cpu.alloc ? cpu.alloc(n) : new Uint8Array(n);
     const ram = alloc(ramSize);
-    // Two banks: bank A at 0, bank B (same size, or absent) right after it, and the pair
-    // repeats every 2 x bank A up to $3FFFFFFF. 1 MB = A only (256K SIMMs), 2 MB = A + B,
-    // 4 MB = A only (1 MB SIMMs), 8 MB = A + B. Bank B absent reads as 0.
-    const bankA = ramSize <= 0x200000 ? 0x100000 : 0x400000;
-    const ramMask = 2 * bankA - 1;
-    const ramBits = bankA === 0x100000 ? 0x00 : 0x40;               // VIA 2 PA7-6
+    // Two banks (as MAME's GLUE): bank A (1, 4, 16 or 64 MB: four SIMMs) at 0, bank B (the
+    // rest, or absent) from `boundary`, and the pair repeats every 2 x boundary up to
+    // $3FFFFFFF; a bank smaller than boundary repeats up to it, bank B absent reads as 0.
+    // Mac II: boundary = bank A, and VIA 2 PA7-6 tell the ROM its size (1 MB = A only with
+    // 256K SIMMs, 2 MB = A + B, 4 MB = A with 1 MB SIMMs, 8 MB = A + B). SE/30: the ROM
+    // writes PA7-6 (the size of bank A's chips) while it sizes the memory, and the GLUE puts
+    // bank B at 1 MB << 2 x PA7-6.
+    let bankA = 0x100000;
+    while (bankA < 0x4000000 && bankA * 4 <= ramSize) bankA *= 4;
+    const bankB = ramSize - bankA;
+    const ramBits = bankA === 0x100000 ? 0x00 : 0x40;               // VIA 2 PA7-6 (Mac II)
+    let glue = 0xc0, boundary = se30 ? 0x100000 << 2 * (glue >> 6) : bankA;
+    // Offset in ram of physical address p (< $40000000), or -1.
+    function ramOff(p) {
+      const o = p & (2 * boundary - 1);
+      if (o < boundary) return bankA >= boundary ? o : o & (bankA - 1);
+      if (!bankB) return -1;
+      return bankA + (bankB >= boundary ? o - boundary : (o - boundary) & (bankB - 1));
+    }
+    function setGlue(v) {
+      if ((v & 0xc0) === glue) return;
+      glue = v & 0xc0; boundary = 0x100000 << 2 * (glue >> 6);
+      if (!overlay) fastRam();
+    }
     const rom = alloc(0x40000), romMask = 0x3ffff;
 
     let clk = 0, frac = 0;
@@ -51,16 +79,16 @@ const MACII = (() => {
       now: () => clk, div: 20,
       portA(v) { portA1 = v; },
       portB(v) { rtc.port(v); adb.portB(v); },
-      inA: () => 0x81,                                        // PA7 SCC idle, PA0 (no AppleTalk boot)
+      inA: () => se30 ? 0xc1 : 0x81,                          // PA7 SCC idle, PA0 (no AppleTalk boot), PA6 SE/30
       inB: () => (rtc.data() ? 1 : 0) | adb.intBit() | 0xf6,
       irq(on) { via1Irq = on; cpu.irqChanged(); },
       srOut() { }, srRead() { }
     });
     const via2 = VIA.create({
       now: () => clk, div: 20,
-      portA() { },
+      portA(v) { if (se30) setGlue(v); },
       portB(v) {
-        setMode32((v & 0x08) !== 0);                          // PB3: 32-bit addressing
+        if (!se30) setMode32((v & 0x08) !== 0);               // PB3: 32-bit addressing (address map unit)
         // PB2 low turns the power off (Shut Down).
         if (!(v & 0x04) && (via2.state.ddrb & 0x04)) { halted = -1; hooks.powerOff && hooks.powerOff(); cpu.stop(); }
       },
@@ -68,14 +96,14 @@ const MACII = (() => {
       // with 1 MB SIMMs, 2 = 16 MB, 3 = 64 MB; bank B follows it). The ROM sizes memory from it:
       // a wrong value made 8 MB fail the start-up test (white screen, test manager loop).
       // PA5-0: slot interrupts, active low.
-      inA: () => ramBits | (0x3f & ~(card.pending ? 1 << (SLOT - 9) : 0)),
-      inB: () => 0xff,
+      inA: () => (se30 ? glue : ramBits) | (0x3f & ~(card.pending ? 1 << (SLOT - 9) : 0)),
+      inB: () => se30 ? 0x87 : 0xff,
       irq(on) { via2Irq = on; cpu.irqChanged(); },
       srOut() { }, srRead() { }
     });
     const adb = ADB.create({ via: via1, now: () => clk, clock: CLOCK });
     const iwm = IWM.create({
-      now: () => clk,
+      now: () => clk, superDrive: se30, clock: CLOCK,
       headSel: () => (portA1 & 0x20) !== 0,
       ejected: (n, disk) => hooks.ejected && hooks.ejected(n, disk),
       activity: (n, kind) => hooks.activity && hooks.activity(n, kind)
@@ -89,11 +117,12 @@ const MACII = (() => {
     });
     const asc = ASC.create({ irq() { via2.flag(via2.IFR_CB1); } });
     const card = VIDEOCARD.create({
-      slot: SLOT, size: opts.screen,
+      slot: SLOT, size: se30 ? '512x342' : opts.screen, depths: se30 ? [1] : null,
       mode32: () => mode32,
       // The video mode in the card's slot PRAM (XPRAM $46 + 8 x (slot - 9), byte 2).
       pramMode(v) { const a = 0x46 + 8 * (SLOT - 9) + 2; if (v === undefined) return rtc.pram[a]; rtc.pram[a] = v; },
-      r8: a => bus.r8(a >>> 0), w8: (a, v) => bus.w8(a >>> 0, v),
+      // The driver's addresses are the program's: through the 68030's MMU on the SE/30.
+      r8: a => cpu.rd8 ? cpu.rd8(a >>> 0) : bus.r8(a >>> 0), w8: (a, v) => cpu.wr8 ? cpu.wr8(a >>> 0, v) : bus.w8(a >>> 0, v),
       irq(on) { card.pending = on; if (on) via2.flag(via2.IFR_CA1); },
       trace: hooks.videoTrace
     });
@@ -127,6 +156,11 @@ const MACII = (() => {
     }
     // Registers with side effects answer a word access once (their byte lane repeated);
     // the ASC FIFO and the SCSI pseudo-DMA take every byte, as dynamic bus sizing does.
+    // A word at an odd address is two byte cycles (the 68020/030 splits it): the SE/30's floppy
+    // driver starts a write with move.w #$0008 at the SWIM's register 6 - 1, i.e. $00 to
+    // register 6 and $08 (action) to register 7. A word written at an even address gives the
+    // IWM/SWIM its low byte (as MAME's iwm_w).
+    const isIwm = o => o >= 0x16000 && o < 0x18000;
     const byteWise = o => (o >= 0x06000 && o < 0x08000) || (o >= 0x12000 && o < 0x16000);
 
     // The address map unit: in 24-bit mode (VIA 2 PB3 low) the top byte is ignored and the
@@ -166,13 +200,22 @@ const MACII = (() => {
     // The WebAssembly core reaches RAM and ROM itself through its page maps (32-bit and 24-bit
     // addresses). While the overlay is on, the ROM's own space goes through the bus, whose first
     // read there turns the overlay off.
+    // The banks are mapped chunk by chunk (2 x boundary each): bank A, then bank B.
     function fastRam() {
-      cpu.setRam(overlay ? null : ram, ramSize);
+      cpu.setRam(overlay || bankB || boundary !== bankA ? null : ram, ramSize);
       if (!cpu.map) return;
-      const low = overlay ? [rom, null, {}] : [ram, ram, { period: 2 * bankA }];
-      cpu.map(0, 0x40000000, ...low);
+      const banks = (end, o) => {
+        const a = ram.subarray(0, Math.min(bankA, boundary));
+        const b = bankB ? ram.subarray(bankA, bankA + Math.min(bankB, boundary)) : null;
+        for (let c = 0; c < end; c += 2 * boundary) {
+          cpu.map(c, c + boundary, a, a, o);
+          cpu.map(c + boundary, c + 2 * boundary, b, b, o);
+        }
+      };
+      if (overlay) cpu.map(0, 0x40000000, rom, null); else banks(0x40000000, {});
       cpu.map(0x40000000, 0x50000000, overlay ? null : rom, null);
-      cpu.map(0, 0x800000, low[0], low[1], { ...low[2], mode24: true });
+      if (se30) return;
+      if (overlay) cpu.map(0, 0x800000, rom, null, { mode24: true }); else banks(0x800000, { mode24: true });
       cpu.map(0x800000, 0x900000, overlay ? null : rom, null, { mode24: true });
     }
 
@@ -181,7 +224,7 @@ const MACII = (() => {
       // the value at 0; with one bank it expects nothing right after bank A.
       r8(a) {
         const p = phys(a);
-        if (p < 0x40000000) { if (overlay) return rom[p & romMask]; const o = p & ramMask; return o < ramSize ? ram[o] : 0; }
+        if (p < 0x40000000) { if (overlay) return rom[p & romMask]; const o = ramOff(p); return o >= 0 ? ram[o] : 0; }
         if (p < 0x50000000) { if (overlay) { overlay = false; fastRam(); } return rom[p & romMask]; }
         if (p < 0x60000000) return io8(p);
         if (p >= 0x90000000) return slotRead(p, 1);
@@ -191,11 +234,11 @@ const MACII = (() => {
         const p = phys(a);
         if (p < 0x40000000) {
           if (overlay) { const o = p & romMask; return (rom[o] << 8) | rom[o + 1]; }
-          const o = p & ramMask; return o < ramSize ? (ram[o] << 8) | ram[o + 1] : 0;
+          const o = ramOff(p); return o >= 0 ? (ram[o] << 8) | ram[o + 1] : 0;
         }
         if (p < 0x50000000) { if (overlay) { overlay = false; fastRam(); } const o = p & romMask; return (rom[o] << 8) | rom[o + 1]; }
         if (p < 0x60000000) {
-          if (byteWise(p & 0x1ffff)) return (io8(p) << 8) | io8(p + 1);
+          if (byteWise(p & 0x1ffff) || (p & 1)) return (io8(p) << 8) | io8(p + 1);
           const v = io8(p); return (v << 8) | v;
         }
         if (p >= 0x90000000) return (slotRead(p, 2) << 8) | slotRead(p + 1, 2);
@@ -203,18 +246,18 @@ const MACII = (() => {
       },
       w8(a, v) {
         const p = phys(a);
-        if (p < 0x40000000) { if (!overlay) { const o = p & ramMask; if (o < ramSize) ram[o] = v; } return; }
+        if (p < 0x40000000) { if (!overlay) { const o = ramOff(p); if (o >= 0) ram[o] = v; } return; }
         if (p < 0x50000000) return;
         if (p < 0x60000000) { ioW8(p, v); return; }
         if (p >= 0x90000000) slotWrite(p, v, 1);
       },
       w16(a, v) {
         const p = phys(a);
-        if (p < 0x40000000) { if (!overlay) { const o = p & ramMask; if (o < ramSize) { ram[o] = v >> 8; ram[o + 1] = v & 0xff; } } return; }
+        if (p < 0x40000000) { if (!overlay) { const o = ramOff(p); if (o >= 0) { ram[o] = v >> 8; ram[o + 1] = v & 0xff; } } return; }
         if (p < 0x50000000) return;
         if (p < 0x60000000) {
-          if (byteWise(p & 0x1ffff)) { ioW8(p, v >> 8); ioW8(p + 1, v & 0xff); return; }
-          ioW8(p, v >> 8); return;
+          if (byteWise(p & 0x1ffff) || (p & 1)) { ioW8(p, v >> 8); ioW8(p + 1, v & 0xff); return; }
+          ioW8(p, isIwm(p & 0x1ffff) ? v & 0xff : v >> 8); return;
         }
         if (p >= 0x90000000) { slotWrite(p, v >> 8, 2); slotWrite(p + 1, v & 0xff, 2); }
       },
@@ -268,7 +311,7 @@ const MACII = (() => {
       tickAt = clk + FRAME; secAt = clk + CLOCK; sndAt = clk + LINE;
       halted = 0;
       via1.reset(clk); via2.reset(clk); scc.reset(); iwm.reset(); scsi.reset(); asc.reset(); adb.reset(); card.reset();
-      overlay = true; setMode32(true); fastRam();
+      overlay = true; setMode32(true); glue = 0xc0; if (se30) boundary = 0x4000000; fastRam();
       if (cpu.fpu) cpu.fpu.reset();
       cpu.reset();
       schedule();
@@ -281,11 +324,11 @@ const MACII = (() => {
       cpu.run();
     }
 
-    cpu.init(bus, 68020);
+    cpu.init(bus, se30 ? 68030 : 68020);
     if (typeof FPU !== 'undefined') cpu.fpu = FPU.create({ cpu });
 
     return {
-      model: 'II', CLOCK, FRAME, W: card.W, H: card.H,
+      model: se30 ? 'SE30' : 'II', CLOCK, FRAME, W: card.W, H: card.H,
       loadRom(bytes) { rom.fill(0); rom.set(bytes.subarray(0, 0x40000)); },
       reset, run,
       runFrame() { run(FRAME); },
