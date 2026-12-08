@@ -151,7 +151,12 @@ const QUADRAAV = (() => {
       return moved;
     }
 
-    /* ---- PSC sound: 16-bit stereo double buffer in memory, read a frame behind ---- */
+    /* ---- PSC sound: 16-bit stereo double buffer in memory ---- */
+    // Played at the hardware position (sndPos, in the 2 x size ring at sndOutBase), as the
+    // ROM expects: the startup chime plays straight from the ROM and moves the base by a whole
+    // ring each time the position wraps to 0; read a frame behind, the two halves came out
+    // swapped, with a tear at every joint. Each output sample (22254 Hz) is the mean of the
+    // samples played since the previous one (24, 32 or 48 kHz), not just one of them.
     const sndRate = () => 16384000 * 3 / [2048, 1536, 1024, 1024][(sndCom >> 9) & 3];
     const sndSz = () => Math.max(sndSize, 4);
     const sndPos = () => Math.floor(clk * sndRate() / CLOCK);
@@ -160,12 +165,18 @@ const QUADRAAV = (() => {
       frameAt = Math.ceil((f + 1) * size * CLOCK / r);
       if (frameAt <= clk) frameAt = clk + 1;
     }
+    let sndLast = -1;
     function sndSample() {
+      const pos = sndPos(), from = pos - sndLast > 0 && pos - sndLast <= 8 ? sndLast + 1 : pos;
+      sndLast = pos;
       if (!(sndCom & SNDCOM_OUTEN) || (singerCtl & SINGER_MUTE)) return 0;
-      const size = sndSz(), i = ((sndPos() - size) % (2 * size) + 2 * size) % (2 * size);
-      const a = (sndOutBase + i * 4) >>> 0;
-      const l = (bus.r16(a) << 16) >> 16, r = (bus.r16(a + 2) << 16) >> 16;
-      return (l * ATTEN[(singerCtl >> 8) & 15] + r * ATTEN[(singerCtl >> 4) & 15]) / (65536 * 65536);
+      const ring = 2 * sndSz(), gl = ATTEN[(singerCtl >> 8) & 15], gr = ATTEN[(singerCtl >> 4) & 15];
+      let sum = 0;
+      for (let p = from; p <= pos; p++) {
+        const a = (sndOutBase + (p % ring) * 4) >>> 0;
+        sum += ((bus.r16(a) << 16) >> 16) * gl + ((bus.r16(a + 2) << 16) >> 16) * gr;
+      }
+      return sum / (pos - from + 1) / (65536 * 65536);
     }
 
     /* ---- PSC registers ($50F31000-$50F32FFF), 32 bits ---- */
