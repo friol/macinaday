@@ -186,8 +186,12 @@ const ESP = (() => {
       }
       xferDone();
     }
+    // An odd byte left in the FIFO with 16-bit DMA (config 3 bit 2) cannot go by DMA: the
+    // transfer ends with it there and the driver reads it from the FIFO register (the
+    // Quadra 840AV's driver reads unaligned buffers this way).
     function xferDone() {
-      if (xfer && !fifo.length && ((status & 0x10) || phase !== xferPhase || target < 0)) { xfer = false; interrupt(0x10); }
+      const left = inbound() || phase !== xferPhase ? (config3 & 4 ? 1 : 0) : 0;
+      if (xfer && fifo.length <= left && ((status & 0x10) || phase !== xferPhase || target < 0)) { xfer = false; interrupt(0x10); }
     }
 
     return {

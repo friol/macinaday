@@ -16,23 +16,27 @@
     layout();
   }
 
-  // Three machines: the ROM decides which one runs (128 KB: Plus, 256 KB: Mac II, 1 MB:
-  // Quadra 700). Each keeps its ROM (IndexedDB files/romKey) and its PRAM (localStorage).
+  // Four machines: the ROM decides which one runs (128 KB: Plus, 256 KB: Mac II, 1 MB:
+  // Quadra 700, 2 MB: Quadra 840AV). Each keeps its ROM (IndexedDB files/romKey) and its PRAM
+  // (localStorage).
   const MODELS = {
     plus: { name: 'Mac Plus', romSize: 0x20000, romKey: 'rom', pram: 'pram', Machine: () => MAC, rams: ['1', '2', '4'],
       rom: 'Macintosh Plus ROM (128 KB)' },
     ii: { name: 'Mac II', romSize: 0x40000, romKey: 'romII', pram: 'pramII', Machine: () => MACII, rams: ['1', '2', '4', '8'],
       screens: ['640x480', '800x600', '832x624', '1024x768', '1152x870'], rom: 'Macintosh II ROM (256 KB)' },
     q700: { name: 'Quadra 700', romSize: 0x100000, romKey: 'romQ700', pram: 'pramQ700', Machine: () => QUADRA, rams: ['4', '8', '16', '32'],
-      screens: ['512x384', '640x480', '832x624', '1152x870'], rom: 'Quadra 700 ROM (1 MB)' }
+      screens: ['512x384', '640x480', '832x624', '1152x870'], rom: 'Quadra 700 ROM (1 MB)' },
+    q840av: { name: 'Quadra 840AV', romSize: 0x200000, romKey: 'romQ840AV', pram: 'pramQ840AV', Machine: () => QUADRAAV, rams: ['8', '16', '32', '64'],
+      screens: ['512x384', '640x480', '832x624', '1024x768', '1152x870'], rom: 'Quadra 840AV ROM (2 MB)', noFloppy: true }
   };
-  const modelOfRom = n => n === 0x20000 ? 'plus' : n === 0x40000 ? 'ii' : n === 0x100000 ? 'q700' : null;
+  const modelOfRom = n => n === 0x20000 ? 'plus' : n === 0x40000 ? 'ii' : n === 0x100000 ? 'q700' : n === 0x200000 ? 'q840av' : null;
   const KNOWN_ROMS = {
     0x4d1eeee1: 'Macintosh Plus ROM v1',
     0x4d1eeae1: 'Macintosh Plus ROM v2',
     0x4d1f8172: 'Macintosh Plus ROM v3',
     0x97851db6: 'Macintosh II ROM (800K, v1)',
-    0x420dbff3: 'Quadra 700/900 ROM'
+    0x420dbff3: 'Quadra 700/900 ROM',
+    0x5bf10fd1: 'Quadra 660AV/840AV ROM'
   };
 
   const S = {
@@ -102,7 +106,7 @@
   function createMachine() {
     const pram = STORE.load(pramKey(), null);
     const M = MODELS[S.model];
-    if (!M.rams.includes(S.ram)) S.ram = '4';
+    if (!M.rams.includes(S.ram)) S.ram = M.rams.includes('4') ? '4' : M.rams[0];
     const mac = M.Machine().create({
       ramSize: parseInt(S.ram) * 1024 * 1024,
       screen: S.screen,
@@ -154,13 +158,14 @@
   function setRom(bytes, name, remember) {
     const model = modelOfRom(bytes.length);
     if (!model) {
-      if (bytes.length === 0x10000) toast('This is a 64 KB ROM (Mac 128K/512K): load a Mac Plus (128 KB), Mac II (256 KB) or Quadra 700 (1 MB) ROM.');
-      else toast('This file is not a Mac Plus (128 KB), Mac II (256 KB) or Quadra 700 (1 MB) ROM.');
+      if (bytes.length === 0x10000) toast('This is a 64 KB ROM (Mac 128K/512K): load a Mac Plus (128 KB), Mac II (256 KB), Quadra 700 (1 MB) or Quadra 840AV (2 MB) ROM.');
+      else toast('This file is not a Mac Plus (128 KB), Mac II (256 KB), Quadra 700 (1 MB) or Quadra 840AV (2 MB) ROM.');
       return false;
     }
     const sum = romChecksum(bytes);
     if (!KNOWN_ROMS[sum]) toast(model === 'ii' ? 'Unknown 256 KB ROM: only the first Mac II ROM (800K drives) is supported.' :
-      model === 'q700' ? 'Unknown 1 MB ROM: only the Quadra 700/900 ROM (checksum 420DBFF3) is supported.' : 'Unknown ROM: it may not work (expected a Macintosh Plus ROM).');
+      model === 'q700' ? 'Unknown 1 MB ROM: only the Quadra 700/900 ROM (checksum 420DBFF3) is supported.' :
+      model === 'q840av' ? 'Unknown 2 MB ROM: only the Quadra 660AV/840AV ROM (checksum 5BF10FD1) is supported.' : 'Unknown ROM: it may not work (expected a Macintosh Plus ROM).');
     if (remember) STORE.put('files', MODELS[model].romKey, { name, bytes });
     if (S.mac && model !== S.model) switchModel(model, bytes, name);
     else { S.model = model; useRom(bytes, name); if (S.mac) S.mac.loadRom(S.rom); }
@@ -188,7 +193,7 @@
     const sel = $('ram');
     const M = MODELS[S.model];
     sel.querySelectorAll('option').forEach(o => { o.hidden = !M.rams.includes(o.value); });
-    if (!M.rams.includes(S.ram)) { S.ram = S.model === 'q700' ? '8' : '4'; STORE.save('ram', S.ram); }
+    if (!M.rams.includes(S.ram)) { S.ram = S.model === 'q700' || S.model === 'q840av' ? '8' : '4'; STORE.save('ram', S.ram); }
     sel.value = S.ram;
     document.querySelectorAll('.color-only').forEach(e => { e.hidden = !M.screens; });
     $('blankBtn').title = 'Insert a new blank ' + (S.model === 'q700' ? '1.44 MB' : '800K') + ' disk';
@@ -220,7 +225,8 @@
     updateDrives();
   updateHds();
     toast('Inserted "' + disk.name + '" in the ' + (n ? 'external' : 'internal') + ' drive.' +
-      (disk.hd && S.model !== 'q700' ? ' 1.44 MB disks need the SuperDrive of the Quadra 700: this Mac cannot read it.' : ''));
+      (MODELS[S.model].noFloppy ? ' The floppy drive of the Quadra 840AV is not emulated: the Mac cannot see this disk.' :
+        disk.hd && S.model !== 'q700' ? ' 1.44 MB disks need the SuperDrive of the Quadra 700: this Mac cannot read it.' : ''));
   }
 
   function ejectDisk(n) {
@@ -652,7 +658,7 @@
 
   /* ---------- files ---------- */
   async function readFile(f) { return new Uint8Array(await f.arrayBuffer()); }
-  const isRomSize = n => n === 0x20000 || n === 0x10000 || n === 0x40000 || n === 0x100000;
+  const isRomSize = n => n === 0x20000 || n === 0x10000 || n === 0x40000 || n === 0x100000 || n === 0x200000;
 
   let diskTarget = 0;
   $('romBtn').onclick = $('msgRom').onclick = () => { SOUND.unlock(); $('romFile').click(); };

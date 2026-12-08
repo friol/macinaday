@@ -70,7 +70,9 @@ function sprintf(fmt) {
 // fetches included, are there and skip the address decoder. glueRamTop = 0 turns it off.
 // With the 68040's MMU on (glueMmu), logical addresses go through MMU040.xlate first; an
 // access that crosses a page is split into bytes, each translated on its own.
+// A bus may answer long words itself (r32/w32: registers that see the whole 32 bits at once).
 var glueRam = new Uint8Array(4), glueRamTop = 0, glueMask = 0xffffff, glueBus = null, glueMmu = false;
+var glueStartA = new Uint32Array(8);   // A0-A7 at the start of the instruction (68040 with the MMU on)
 function physGet8(a) {
   a = (a & glueMask) >>> 0;
   return a < glueRamTop ? glueRam[a] : glueBus.r8(a);
@@ -81,7 +83,9 @@ function physGet16(a) {
 }
 function physGet32(a) {
   a = (a & glueMask) >>> 0;
-  return a + 3 < glueRamTop ? ((glueRam[a] << 24) | (glueRam[a + 1] << 16) | (glueRam[a + 2] << 8) | glueRam[a + 3]) >>> 0 : ((glueBus.r16(a) << 16) | glueBus.r16(((a + 2) & glueMask) >>> 0)) >>> 0;
+  if (a + 3 < glueRamTop) return ((glueRam[a] << 24) | (glueRam[a + 1] << 16) | (glueRam[a + 2] << 8) | glueRam[a + 3]) >>> 0;
+  if (glueBus.r32) return glueBus.r32(a);
+  return ((glueBus.r16(a) << 16) | glueBus.r16(((a + 2) & glueMask) >>> 0)) >>> 0;
 }
 function physPut8(a, v) {
   a = (a & glueMask) >>> 0;
@@ -94,6 +98,7 @@ function physPut16(a, v) {
 function physPut32(a, v) {
   a = (a & glueMask) >>> 0;
   if (a + 3 < glueRamTop) { const r = glueRam; r[a] = v >>> 24; r[a + 1] = v >> 16; r[a + 2] = v >> 8; r[a + 3] = v; return; }
+  if (glueBus.w32) { glueBus.w32(a, v >>> 0); return; }
   glueBus.w16(a, (v >>> 16) & 0xffff); glueBus.w16(((a + 2) & glueMask) >>> 0, v & 0xffff);
 }
 function SAER_Memory_get8(a) { return physGet8(glueMmu ? MMU040.xlate(a, 0, 1) : a); }
@@ -186,6 +191,7 @@ var SAER = {
     do_cycles(c) {
       CPUGLUE.bus.cycles(c >> 8);
       const r = SAER_CPU_regs;
+      if (glueMmu) glueStartA.set(r.a);                    // see CPUGLUE.busError
       if (CPUGLUE.pendingFault) CPUGLUE.fixFaultFrame();
       // RTD #d (68010+): the core adds d to the PC instead of the stack pointer.
       if (r.opcode === 0x4e74 && SAEV_config.cpu.model >= SAEC_Config_CPU_Model_68010) {
@@ -313,7 +319,15 @@ var CPUGLUE = {
   setPC(pc) { SAER_CPU_setPC(pc >>> 0); },
   // A bus error on the access in progress (empty NuBus slots): the core unwinds and takes
   // exception 2.
+  // The 68040 restarts the faulted instruction from the start, with the address registers as
+  // they were: the core has already done the (An)+ / -(An) updates of the accesses before the
+  // fault, so put them back (with the MMU on, the glue keeps them at each instruction). Else
+  // a page fault of virtual memory on "move.l (a0)+,(a1)+" copied the page shifted by 4.
+  // Not for a fault on the opcode fetch itself: that comes before the glue has seen the new
+  // instruction, and the registers are already right (restoring undid the previous one, e.g.
+  // the push of a BSR into a page not in memory).
   busError(addr, read, size, atc, inst) {
+    if (this.m040 && glueMmu && !(inst && (addr >>> 0) === (SAER_CPU_regs.instruction_pc >>> 0))) SAER_CPU_regs.a.set(glueStartA);
     if (SAEV_config.cpu.model >= SAEC_Config_CPU_Model_68020) this.pendingFault = { addr: addr >>> 0, read, size, atc, inst };
     SAER.cpu.exception2(addr, read ? 1 : 0, size, inst ? 6 : 5);
   },
@@ -349,8 +363,8 @@ var CPUGLUE = {
     SAER_CPU_regs.a[7] = n >>> 0;
   },
   // 68040 instructions the core does not know, run before the opcode (true = handled: the
-  // opcode becomes a NOP with the PC past the instruction). Privileged ones in user mode are
-  // left to the core (line F or illegal).
+  // opcode becomes a NOP with the PC past the instruction). Privileged ones in user mode take
+  // the privilege violation exception (MOVEC is left to the core, which does the same).
   op040(r) {
     const op = r.opcode, pc = SAER_CPU_getPC();
     const reg = n => n < 8 ? r.d[n] >>> 0 : r.a[n - 8] >>> 0;
@@ -364,6 +378,10 @@ var CPUGLUE = {
       return done(pc + 2);
     }
     if ((op & 0xf000) !== 0xf000) return false;
+    // CINV, CPUSH, PFLUSH, PTEST are privileged: in user mode, privilege violation (not line F).
+    // System 7.5 runs code in user mode when virtual memory is on, and its handler performs
+    // them (FlushCache in the ROM does CPUSHA); a line F exception was "error type 10".
+    if (!r.s && op < 0xf600) { SAER_CPU_exception(8); r.opcode = 0x4e71; return true; }
     if ((op & 0xff00) === 0xf400 && r.s) return done(pc);                // CINV, CPUSH: no caches here
     if ((op & 0xffe0) === 0xf500 && r.s) { MMU040.flush(); return done(pc); }   // PFLUSH
     if (((op & 0xfff8) === 0xf548 || (op & 0xfff8) === 0xf568) && r.s) {        // PTESTW, PTESTR (An)

@@ -33,22 +33,18 @@ const ADB = (() => {
     F2: 0x78, PageDown: 0x79, F1: 0x7a
   };
 
-  function create(hooks) {
-    // hooks: via, now(), clock (CPU Hz)
-    const BYTE = Math.round(hooks.clock * 0.0008);
-    const POLL = Math.round(hooks.clock * 0.011);
+  // The devices on the bus: keyboard at 2, mouse at 3 (also used by the Cuda of the AV Macs).
+  function devices() {
     const kbd = { def: 2, defHandler: 2, handlers: [1, 2, 3], queue: [] };
     const mouse = { def: 3, defHandler: 1, handlers: [1, 2], down: false, sent: false };
     const devs = [kbd, mouse];
-    let state = 3, doneAt = 0, pollAt = 0, intLow = false;
-    let listening = false, lAddr = 0, lReg = 0, lBytes = [], out = [], send = 0xff, lastTalk = -1;
 
-    function resetDevices() {
+    function reset() {
       for (const d of devs) { d.addr = d.def; d.handler = d.defHandler; d.srq = true; }
       kbd.queue.length = 0;
       mouse.sent = mouse.down;
     }
-    resetDevices();
+    reset();
 
     const find = a => devs.find(d => d.addr === a);
     const hasData = d => d === kbd ? kbd.queue.length > 0 : mouse.down !== mouse.sent;
@@ -75,6 +71,25 @@ const ADB = (() => {
       else if (h === 0) { d.addr = addr; d.srq = (b[0] & 0x20) !== 0; }
       else if (d.handlers.includes(h)) d.handler = h;
     }
+
+    return {
+      devs, reset, find, hasData, talk, listen,
+      key(code, down) {
+        kbd.queue.push(code | (down ? 0 : 0x80));
+        if (kbd.queue.length > 64) kbd.queue.splice(0, kbd.queue.length - 64);
+      },
+      button(down) { mouse.down = down; }
+    };
+  }
+
+  function create(hooks) {
+    // hooks: via, now(), clock (CPU Hz)
+    const BYTE = Math.round(hooks.clock * 0.0008);
+    const POLL = Math.round(hooks.clock * 0.011);
+    const bus = devices(), devs = bus.devs, find = bus.find, hasData = bus.hasData, talk = bus.talk, listen = bus.listen;
+    const resetDevices = bus.reset;
+    let state = 3, doneAt = 0, pollAt = 0, intLow = false;
+    let listening = false, lAddr = 0, lReg = 0, lBytes = [], out = [], send = 0xff, lastTalk = -1;
 
     function begin(s) {
       const now = hooks.now();
@@ -137,11 +152,8 @@ const ADB = (() => {
       },
       // Bit for VIA 1 port B: PB3 is /INT.
       intBit: () => (intLow ? 0 : 0x08),
-      key(code, down) {
-        kbd.queue.push(code | (down ? 0 : 0x80));
-        if (kbd.queue.length > 64) kbd.queue.splice(0, kbd.queue.length - 64);
-      },
-      button(down) { mouse.down = down; },
+      key: bus.key,
+      button: bus.button,
       run(now) {
         if (doneAt && now >= doneAt) { doneAt = 0; done(state); }
         if (state === 3 && pollAt && now >= pollAt) poll(now);
@@ -155,7 +167,7 @@ const ADB = (() => {
     };
   }
 
-  return { create, MAP };
+  return { create, devices, MAP };
 })();
 
 if (typeof module !== 'undefined') module.exports = ADB;

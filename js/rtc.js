@@ -85,6 +85,8 @@ const RTC = (() => {
       pram,
       load(bytes) { if (bytes && bytes.length === 256) pram.set(bytes); },
       sync() { seconds = macNow() >>> 0; },
+      set(t) { seconds = t >>> 0; },                     // the Cuda sets the clock this way
+      changed() { hooks.changed(pram); },
       get seconds() { return seconds; }
     };
   }

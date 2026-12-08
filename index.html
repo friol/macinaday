@@ -23,7 +23,7 @@
 
       <div class="card about">
         <h2>About</h2>
-        <p class="info">68000/68020/68040 CPU core from <a href="https://github.com/naTmeg/ScriptedAmigaEmulator" target="_blank" rel="noopener">SAE, the Scripted Amiga Emulator</a> by Rupert Hausberger (<a href="js/vendor/gpl.htm" target="_blank">GPL 2</a>). Floppy format after MAME; Quadra 700 hardware (DAFB video, 53C96 SCSI, Enhanced ASC) after MAME's documentation and drivers; StuffIt decompressors after <a href="https://github.com/MacPaw/XADMaster" target="_blank" rel="noopener">XADMaster</a> (LGPL 2.1). No ROM or system software is included.</p>
+        <p class="info">68000/68020/68040 CPU core from <a href="https://github.com/naTmeg/ScriptedAmigaEmulator" target="_blank" rel="noopener">SAE, the Scripted Amiga Emulator</a> by Rupert Hausberger (<a href="js/vendor/gpl.htm" target="_blank">GPL 2</a>). Floppy format after MAME; Quadra 700 hardware (DAFB video, 53C96 SCSI, Enhanced ASC) and Quadra 840AV hardware (PSC, CIVIC video) after MAME's documentation and drivers; Cuda handshake after QEMU; StuffIt decompressors after <a href="https://github.com/MacPaw/XADMaster" target="_blank" rel="noopener">XADMaster</a> (LGPL 2.1). No ROM or system software is included.</p>
       </div>
     </aside>
 
@@ -56,11 +56,12 @@
         </div>
         <p class="info" id="romInfo">No ROM</p>
         <div class="grid">
-          <label for="model" title="The machine follows the ROM you load: 128 KB for the Mac Plus, 256 KB for the Mac II, 1 MB for the Quadra 700">Model</label>
+          <label for="model" title="The machine follows the ROM you load: 128 KB for the Mac Plus, 256 KB for the Mac II, 1 MB for the Quadra 700, 2 MB for the Quadra 840AV">Model</label>
           <select id="model">
             <option value="plus">Mac Plus</option>
             <option value="ii">Mac II (color)</option>
             <option value="q700">Quadra 700 (68040)</option>
+            <option value="q840av">Quadra 840AV (68040)</option>
           </select>
           <label for="ram">Memory</label>
           <select id="ram">
@@ -70,6 +71,7 @@
             <option value="8">8 MB</option>
             <option value="16">16 MB</option>
             <option value="32">32 MB</option>
+            <option value="64">64 MB</option>
           </select>
           <label for="screenSize" class="color-only" title="The monitor (on the Mac II's video card, or the Quadra's built-in video): changing it restarts the Mac. Thousands and millions of colors are in the Monitors control panel">Screen</label>
           <select id="screenSize" class="color-only">
@@ -156,16 +158,19 @@
   <script src="js/rtc.js"></script>
   <script src="js/keyboard.js"></script>
   <script src="js/adb.js"></script>
+  <script src="js/cuda.js"></script>
   <script src="js/scsi.js"></script>
   <script src="js/esp.js"></script>
   <script src="js/scc.js"></script>
   <script src="js/asc.js"></script>
   <script src="js/video-card.js"></script>
   <script src="js/dafb.js"></script>
+  <script src="js/civic.js"></script>
   <script src="js/fpu.js"></script>
   <script src="js/mac.js"></script>
   <script src="js/macii.js"></script>
   <script src="js/quadra.js"></script>
+  <script src="js/quadraav.js"></script>
   <script src="js/archive.js"></script>
   <script src="js/stuffit-tables.js"></script>
   <script src="js/store.js"></script>

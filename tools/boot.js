@@ -1,9 +1,9 @@
 // Headless boot test in Node: runs the emulator without a browser and saves the Mac screen.
-// Usage: node tools/boot.js <rom> [disk] [seconds] [out.png] [script.js]
+// Usage: node tools/boot.js <rom> [disk] [seconds] [out.png] [script.js] (a disk that is not a floppy image goes on SCSI ID 0)
 // The optional script runs after loading: it gets `mac` and `at(seconds, fn)` to schedule input.
 const fs = require('fs'), path = require('path'), vm = require('vm'), zlib = require('zlib');
 const dir = path.resolve(__dirname, '../js');
-for (const f of ['vendor/sae-cpu.js', 'cpu-glue.js', 'floppy.js', 'iwm.js', 'via.js', 'rtc.js', 'keyboard.js', 'adb.js', 'scsi.js', 'esp.js', 'scc.js', 'asc.js', 'video-card.js', 'dafb.js', 'fpu.js', 'mac.js', 'macii.js', 'quadra.js'].filter(f => fs.existsSync(path.join(dir, f))))
+for (const f of ['vendor/sae-cpu.js', 'cpu-glue.js', 'floppy.js', 'iwm.js', 'via.js', 'rtc.js', 'keyboard.js', 'adb.js', 'cuda.js', 'scsi.js', 'esp.js', 'scc.js', 'asc.js', 'video-card.js', 'dafb.js', 'civic.js', 'fpu.js', 'mac.js', 'macii.js', 'quadra.js', 'quadraav.js'].filter(f => fs.existsSync(path.join(dir, f))))
   vm.runInThisContext(fs.readFileSync(path.join(dir, f), 'utf8'), { filename: f });
 
 const [romPath, diskPath, secs = '20', out = 'boot.png', script] = process.argv.slice(2);
@@ -11,8 +11,8 @@ if (!romPath) { console.log('usage: node tools/boot.js <rom> [disk] [seconds] [o
 
 const soundFrames = [];
 const romBytes = new Uint8Array(fs.readFileSync(romPath));
-const Machine = romBytes.length >= 0x100000 ? QUADRA : romBytes.length >= 0x40000 ? MACII : MAC;   // 1 MB: Quadra 700, 256 KB: Mac II
-const mac = Machine.create({ ramSize: (parseInt(process.env.RAM_MB || (Machine === QUADRA ? '8' : '4')) * 1048576), screen: process.env.SCREEN,
+const Machine = romBytes.length >= 0x200000 ? QUADRAAV : romBytes.length >= 0x100000 ? QUADRA : romBytes.length >= 0x40000 ? MACII : MAC;   // 2 MB: Quadra 840AV, 1 MB: Quadra 700, 256 KB: Mac II
+const mac = Machine.create({ ramSize: (parseInt(process.env.RAM_MB || (Machine === QUADRA || Machine === QUADRAAV ? '8' : '4')) * 1048576), screen: process.env.SCREEN,
   hooks: {
     ejected: (n, d) => { global.ej = d; console.log('[eject] drive', n, d && d.name); },
     halted: id => console.log('[halt]', id),
@@ -20,11 +20,16 @@ const mac = Machine.create({ ramSize: (parseInt(process.env.RAM_MB || (Machine =
     videoTrace(k, code, res) { if (global.videoTrace) global.videoTrace(k, code, res); },
     serial(ch, b, at) { if (global.serialTap) global.serialTap(ch, b, at); },
     scsiTrace(id, c) { if (global.scsiTrace) global.scsiTrace(id, c); },
+    cudaTrace(dir, b) { if (global.cudaTrace) global.cudaTrace(dir, b); },
     sound(s) { if (global.soundTap) global.soundTap(s); let m = 0; for (const v of s) m = Math.max(m, Math.abs(v)); if (m > 0.05) soundFrames.push(Math.round(mac ? mac.frames : 0)); }
   }
 });
 mac.loadRom(romBytes);
-if (diskPath && diskPath !== '-') mac.insert(0, FLOPPY.parse(new Uint8Array(fs.readFileSync(diskPath)), path.basename(diskPath)));
+if (diskPath && diskPath !== '-') {
+  // A floppy image goes in the internal drive, anything else on SCSI ID 0.
+  const bytes = new Uint8Array(fs.readFileSync(diskPath)), floppy = FLOPPY.parse(bytes, path.basename(diskPath));
+  if (floppy) mac.insert(0, floppy); else mac.scsi.attach(0, { name: path.basename(diskPath), data: bytes });
+}
 mac.reset();
 
 const timers = [];
